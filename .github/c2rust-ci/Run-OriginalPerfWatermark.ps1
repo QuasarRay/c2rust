@@ -113,3 +113,57 @@ foreach ($Variant in @('native','mixed')) {
 if ($SignalFailures.Count) {
     throw "Original perf SIGTRAP selftest did not pass on all guests: $($SignalFailures -join '; ')"
 }
+
+# The current TCG guests expose software PMUs only. Exercise the original
+# ring-buffer variant; AUX and other PMU-dependent cases are not covered here.
+$MmapRootfs = "$Work/mmap-rootfs"
+New-Item -ItemType Directory -Force "$MmapRootfs/sys" | Out-Null
+if (Test-Path -LiteralPath "$MmapRootfs/init") { throw 'Use an empty perf mmap selftest rootfs' }
+& make -C $Original "OUTPUT=$MmapRootfs" "KHDR_INCLUDES=-isystem $Work/uapi/include" 'LDFLAGS=-static -pthread' "$MmapRootfs/mmap" *> "$Evidence/perf-mmap-rb-build.log"
+foreach ($File in @("$Original/mmap.c","$Original/Makefile","$Original/../kselftest_harness.h","$MmapRootfs/mmap")) {
+    "$((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash)  $File" | Add-Content -LiteralPath "$Evidence/original-perf-mmap-rb.sha256"
+}
+Copy-Item -LiteralPath "$Rootfs/busybox" -Destination "$MmapRootfs/busybox"
+@'
+#!/busybox sh
+if /busybox mount -t sysfs sysfs /sys; then
+    /mmap -v rb
+    echo "PERF_MMAP_RB_GUEST_EXIT=$?"
+else
+    echo "PERF_MMAP_SYSFS_MOUNT_FAILED"
+fi
+/busybox reboot -f
+'@ | Set-Content -LiteralPath "$MmapRootfs/init"
+& chmod 755 "$MmapRootfs/init" "$MmapRootfs/busybox" "$MmapRootfs/mmap"
+$MmapArchive = "$Work/perf-mmap-initramfs.cpio"
+Push-Location $MmapRootfs
+try {
+    @('init','busybox','mmap','sys') | & cpio --quiet -o -H newc -F $MmapArchive
+} finally { Pop-Location }
+
+$MmapFailures = @()
+foreach ($Variant in @('native','mixed')) {
+    $Guest = @('-machine','accel=tcg','-cpu','max','-nographic','-vga','none','-monitor','none',
+        '-nic','none','-m','2048','-smp','2','-kernel',"$Evidence/$Variant.bzImage",'-initrd',$MmapArchive,
+        '-no-reboot','-append','console=ttyS0 rdinit=/init kunit.enable=0 panic=1 nokaslr')
+    $Log = "$Evidence/$Variant-perf-mmap-rb.ktap"
+    try {
+        & timeout $Timeout $Qemu @QemuOptions @Guest *> $Log
+        $Results = @(Select-String -LiteralPath $Log -CaseSensitive -Pattern '^ok\s+([1-3])\s+perf_mmap\.rb\.(map|remap|unmap)\s*$')
+        $Numbers = @($Results | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+        $Names = @($Results | ForEach-Object { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique)
+        if ($Results.Count -ne 3 -or $Numbers.Count -ne 3 -or ($Names -join ',') -cne 'map,remap,unmap' -or
+            -not (Select-String -Quiet -LiteralPath $Log -Pattern '^PERF_MMAP_RB_GUEST_EXIT=0\s*$') -or
+            -not (Select-String -Quiet -LiteralPath $Log -Pattern '^# Totals: pass:3 fail:0 xfail:0 xpass:0 skip:0 error:0\s*$') -or
+            (Select-String -Quiet -LiteralPath $Log -Pattern '^PERF_MMAP_SYSFS_MOUNT_FAILED|^not ok\b|^ok\s+.*#\s*(?:SKIP|XFAIL|XPASS)\b|Kernel panic')) {
+            throw 'Did not receive three original ring-buffer cases passing without skips'
+        }
+        "Original perf_events/mmap (rb variant) passed on $Variant (3 cases, no skips; AUX not run)." |
+            Set-Content -LiteralPath "$Evidence/$Variant-perf-mmap-rb.log"
+    } catch {
+        $MmapFailures += "${Variant}: $($_.Exception.Message); see $Log"
+    }
+}
+if ($MmapFailures.Count) {
+    throw "Original perf mmap ring-buffer selftest did not pass on all guests: $($MmapFailures -join '; ')"
+}
