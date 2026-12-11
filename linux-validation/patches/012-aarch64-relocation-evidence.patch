@@ -1,0 +1,12 @@
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -75,7 +75,7 @@
+ ### C2R-LNX-010: AArch64 inline asm goto lost caller-specific symbol addends
+ - **Stage:** `find_symbolic_asm_plan` and `asm_address_bound` in `translator/asm_immediates.rs`, with emission in `translator/assembly.rs`. Inside a private C helper, treating a symbol-dependent argument as an ordinary runtime pointer loses the assembler relocation that becomes known at the call site.
+ - **Trigger/fix:** Two private helper calls supplying different static symbols plus addends. Specialize supported direct calls without converting symbolic addresses into ordinary integers. Repair `a4e16865a`.
+-- **Compiler regression:** `aarch64-asm-goto-inline-symbol` standalone. Before: an unsupported immediate/symbol diagnostic. After: both PREL64 relocations match native, including addends 7 and 5. A cross-target CI job is not verified.
++- **Compiler regression:** `aarch64-asm-goto-inline-symbol`. The archived standalone red run reported an unsupported immediate/symbol diagnostic; the repaired run matched both PREL64 relocations. The dedicated PowerShell relocation step in the hosted x86-64 checksum job cross-compiles the unchanged C fixture and its unedited C2Rust output and checks `anchor + 7` and `other_anchor + 5` in both AArch64 objects. Verified in [48869450303](https://github.com/QuasarRay/c2rust/actions/runs/48869450303/job/150290212717) and independently in [48874763919](https://github.com/QuasarRay/c2rust/actions/runs/48874763919/job/150311114997). The hosted step checks object relocations only; it is not the standard Cargo test command and does not boot AArch64 or run AArch64 Objtool. The standalone QEMU test remains separate.
+ 
+ ### C2R-LNX-011: Clang wrapping pointer mode was lost at Rust lowering
+ - **Stage:** The Clang frontend already knew `-fwrapv` / `-fno-strict-overflow`, but its translation-unit export in `c2rust-ast-exporter/src/AstExporter.cpp` omitted that mode. The typed AST therefore gave `convert_pointer_offset` in `c2rust-transpile/src/translator/pointers.rs` and pointer updates in `translator/operators.rs` no way to choose the right Rust operation.
