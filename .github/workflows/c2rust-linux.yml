@@ -60,14 +60,21 @@ jobs:
       - name: Install build and guest dependencies
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          sudo apt-get update
+          # Every requested dependency comes from Ubuntu; do not make test
+          # jobs depend on unrelated vendor repositories on the runner.
+          $UbuntuSources = '/etc/apt/sources.list.d/ubuntu.sources'
+          if (-not (Test-Path -LiteralPath $UbuntuSources -PathType Leaf)) {
+            throw "Missing runner Ubuntu APT source file: $UbuntuSources"
+          }
+          $UbuntuApt = @('-o',"Dir::Etc::sourcelist=$UbuntuSources",'-o','Dir::Etc::sourceparts=-')
+          sudo apt-get @UbuntuApt -o APT::Update::Error-Mode=any update
           $packages = @(
             'build-essential','cmake','pkg-config','binutils','clang-19','llvm-19','llvm-19-dev',
             'libclang-19-dev','libclang-cpp19-dev','bc','bison','flex','libelf-dev','libssl-dev',
             'python3','qemu-system-x86','seabios','xz-utils',
             'busybox-static','cpio','perl','gawk','diffutils','libc-bin','coreutils'
           )
-          sudo apt-get install -y --no-install-recommends @packages
+          sudo apt-get @UbuntuApt install -y --no-install-recommends @packages
       - name: Resolve original Linux pin
         run: |
           git cat-file -e "$env:PINNED_LINUX^{commit}" 2>$null
