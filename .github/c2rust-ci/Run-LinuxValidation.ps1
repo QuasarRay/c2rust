@@ -471,6 +471,14 @@ if ($RequireFortify) {
     if ($Config -notmatch '(?m)^CONFIG_NR_CPUS=4$') { throw 'Expected a four-CPU base configuration' }
     $Config -replace '(?m)^CONFIG_NR_CPUS=4$', 'CONFIG_NR_CPUS=128' |
         Set-Content -NoNewline -LiteralPath "$Build/.config"
+} elseif ($Suite -eq 'perf-watermark') {
+    # The original SIGTRAP selftest uses pthread barriers and joins in the guest.
+    $Config = Get-Content -Raw -LiteralPath "$PSScriptRoot/configs/$Configuration.config"
+    if ($Config -notmatch '(?m)^# CONFIG_FUTEX is not set$') {
+        throw 'Expected an explicit disabled CONFIG_FUTEX setting in the perf base config'
+    }
+    $Config -replace '(?m)^# CONFIG_FUTEX is not set$', 'CONFIG_FUTEX=y' |
+        Set-Content -NoNewline -LiteralPath "$Build/.config"
 } elseif ($Suite -eq 'curve25519') {
     $Config = Get-Content -Raw -LiteralPath "$PSScriptRoot/configs/$Configuration.config"
     $Config = $Config -replace '(?m)^CONFIG_KUNIT_ALL_TESTS=y$', '# CONFIG_KUNIT_ALL_TESTS is not set'
@@ -522,7 +530,7 @@ if ($RequireFortify) {
 # Copy-Item can preserve an older profile timestamp. Force Kconfig to
 # regenerate the values used by the build when switching cached profiles.
 [IO.File]::SetLastWriteTimeUtc("$Build/.config", [DateTime]::UtcNow)
-if ($WarnOracle -or $Suite -in @('xarray-multi-builtin','objagg-builtin','parman-builtin','cpumask-wide','workqueue-ww-mutex','curve25519')) {
+if ($WarnOracle -or $Suite -in @('xarray-multi-builtin','objagg-builtin','parman-builtin','cpumask-wide','workqueue-ww-mutex','curve25519','perf-watermark')) {
     # Apply defaults for options revealed by the copied Kconfig options without a prompt.
     $Olddefconfig = $Make[0..($Make.Count - 2)] + @('olddefconfig')
     Invoke-Checked make $Olddefconfig "$Evidence/olddefconfig.log"
@@ -534,6 +542,9 @@ Assert-CompiledConfig
 Copy-Item "$Build/.config" "$Evidence/effective.config"
 Copy-Item "$Build/include/config/auto.conf" "$Evidence/kbuild-compiled.config"
 foreach ($Option in @('RUST','KUNIT',$Kconfig)) { Assert-Match "$Build/.config" "^CONFIG_${Option}=y$" }
+if ($Suite -eq 'perf-watermark') {
+    Assert-Match "$Evidence/kbuild-compiled.config" '^CONFIG_FUTEX=y$'
+}
 if ($RequireFortify) {
     Assert-Match "$Evidence/kbuild-compiled.config" '^CONFIG_FORTIFY_SOURCE=y$'
 }
