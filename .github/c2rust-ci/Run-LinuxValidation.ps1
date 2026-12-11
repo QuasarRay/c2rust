@@ -841,6 +841,7 @@ if ($Suite -eq 'curve25519') {
 Invoke-Checked python3 @("$PSScriptRoot/compare-original-ktap.py","$Evidence/native.ktap","$Evidence/mixed.ktap") |
     Tee-Object -FilePath "$Evidence/ktap-parity.log"
 if ($Suite -eq 'workqueue-ww-mutex') {
+    $FailedStressImages = @()
     foreach ($Variant in @('native','mixed')) {
         $Init = @(Invoke-Checked nm @('--defined-only',"$Evidence/$Variant.vmlinux") |
             Select-String -Pattern '^([0-9a-f]+) [tT] test_ww_mutex_init$')
@@ -857,10 +858,14 @@ if ($Suite -eq 'workqueue-ww-mutex') {
         $StressFailure = Select-String -Path $Log -Pattern 'stress \(stress_[a-z_]+\) failed with -?[0-9]+'
         if ($StressFailure) {
             $StressFailure | ForEach-Object Line | Set-Content "$Evidence/$Variant-ww-stress-failure.log"
-            throw "$Variant original ww_mutex stress failed despite its aggregate success banner"
+            $FailedStressImages += $Variant
+            continue
         }
         Select-String -LiteralPath $Log -Pattern 'Beginning ww|All ww mutex selftests passed' |
             ForEach-Object Line | Set-Content "$Evidence/$Variant-ww-mutex.log"
+    }
+    if ($FailedStressImages.Count) {
+        throw "Original ww_mutex stress failed despite the aggregate success banner in: $($FailedStressImages -join ', ')"
     }
     'The original wound and wait-die mutex classes passed in both images.' |
         Tee-Object -FilePath "$Evidence/ww-mutex-parity.log"
