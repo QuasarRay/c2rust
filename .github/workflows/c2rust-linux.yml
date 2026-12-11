@@ -127,7 +127,7 @@ jobs:
           rustup target add $Target --toolchain $env:RUSTUP_TOOLCHAIN
           $Linux = $PWD.Path
           $Translator = "$Linux/.c2rust-work/cargo/debug/c2rust-transpile"
-          $Clang = (Get-Command clang-19 -CommandType Application).Source
+          $Clang = (Get-Command clang-19 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
           $Fixture = "$Linux/vendor/c2rust/tests/integration/aarch64-asm-goto-inline-symbol/branch_immediate.c"
           $Work = "$Linux/.c2rust-work/checksum/arm64-asm-relocs"
           $Evidence = "$Linux/.c2rust-work/checksum/evidence/arm64-asm-relocs"
