@@ -1,0 +1,14 @@
+name: Linux validation publishing check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Confirm workflow checkout branch
+        run: Write-Output $env:GITHUB_REF
