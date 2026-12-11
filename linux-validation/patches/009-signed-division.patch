@@ -1,0 +1,134 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -547,6 +547,22 @@
+ }
+ 
+ #[test]
++fn dynamic_signed_division_and_remainder_use_freestanding_traps() {
++    let fixture = Fixture::new("x86-freestanding-signed-division");
++    let source = fixture.copy_source("division.c");
++    fixture.native_and_object(&source, KERNEL, &[]);
++    let imports = fixture.symbols(&["-u"], "translated.o");
++    assert!(
++        !imports.contains("panic_const_div") && !imports.contains("panic_const_rem"),
++        "signed division imported a Rust panic routine:\n{imports}"
++    );
++    let instructions = fixture.checked(fixture.command("objdump").args(["-d", "translated.o"]));
++    assert!(instructions.lines().any(|line| line.ends_with("ud2")), "{instructions}");
++    // Only C-defined inputs run in the native-vs-translated oracle.
++    fixture.link_and_run("translated.o", "translated", &[]);
++}
++
++#[test]
+ fn gnu_preferred_alignment_uses_clang_values_without_evaluating_operand() {
+     let fixture = Fixture::new("x86-freestanding-c-preferred-alignment");
+     let source = fixture.compare("alignment.c", FREESTANDING, &[]);
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/operators.rs b/vendor/c2rust/c2rust-transpile/src/translator/operators.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/operators.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/operators.rs
+@@ -598,13 +598,10 @@
+         rhs: Box<Expr>,
+         lhs_rhs_ids: Option<(CExprId, CExprId)>,
+     ) -> TranslationResult<WithStmts<Box<Expr>>> {
+-        let is_unsigned_integral_type = self
+-            .ast_context
+-            .resolve_type(ctype)
+-            .kind
+-            .is_unsigned_integral_type();
+-
+-        if is_unsigned_integral_type
++        let result_kind = &self.ast_context.resolve_type(ctype).kind;
++        let is_unsigned_integral_type = result_kind.is_unsigned_integral_type();
++
++        if result_kind.is_integral_type()
+             && matches!(op, c_ast::BinOp::Divide | c_ast::BinOp::Modulus)
+             && !ctx.is_static
+             && !ctx.is_const
+@@ -612,8 +609,9 @@
+             && self.ast_context.target.starts_with("x86_64-")
+             && self.ast_context.target.contains("-linux")
+         {
+-            // A zero divisor has no defined C result. Keep a fail-closed
+-            // hardware trap, without calling a hosted Rust panic routine.
++            // C has no defined result for a zero divisor or an unrepresentable
++            // signed quotient (including remainder with that same pair).
++            // Preserve a fail-closed trap without an out-of-line Rust panic.
+             // Checked methods evaluate each operand exactly once.
+             self.use_feature("core_intrinsics");
+             let method = if op == c_ast::BinOp::Divide {
+diff --git a/vendor/c2rust/tests/integration/x86-freestanding-signed-division/check.c b/vendor/c2rust/tests/integration/x86-freestanding-signed-division/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-freestanding-signed-division/check.c
+@@ -0,0 +1,18 @@
++extern int quotient(int, int);
++extern int signed_remainder(int, int);
++extern long wide_quotient(long, long);
++extern long wide_remainder(long, long);
++extern int compound_signed(int, long);
++extern int volatile_signed(volatile int *, int);
++extern int counted_signed(int, int);
++
++int main(void)
++{
++    int v = -37;
++    return quotient(-37, 5) != -7 || quotient(37, -5) != -7 ||
++           quotient(-37, -5) != 7 || signed_remainder(-37, 5) != -2 ||
++           signed_remainder(37, -5) != 2 || wide_quotient(-0x100000005L, 3) != -1431655767L ||
++           wide_remainder(-0x100000005L, 3) != 0 ||
++           compound_signed(-37, 5) != -7 || compound_signed(-37, 1L << 32) != 0 ||
++           volatile_signed(&v, 5) != -2 || v != -2 || counted_signed(-37, 5) != 86;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-freestanding-signed-division/division.c b/vendor/c2rust/tests/integration/x86-freestanding-signed-division/division.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-freestanding-signed-division/division.c
+@@ -0,0 +1,32 @@
++static const int static_quotient = -37 / 5;
++static int denominator_calls;
++
++static int denominator(int y)
++{
++    ++denominator_calls;
++    return y;
++}
++
++int quotient(int x, int y) { return x / y; }
++int signed_remainder(int x, int y) { return x % y; }
++long wide_quotient(long x, long y) { return x / y; }
++long wide_remainder(long x, long y) { return x % y; }
++
++int compound_signed(int x, long y)
++{
++    x /= y;
++    return x;
++}
++
++int volatile_signed(volatile int *x, int y)
++{
++    *x %= y;
++    return *x;
++}
++
++int counted_signed(int x, int y)
++{
++    denominator_calls = 0;
++    int q = x / denominator(y);
++    return 100 * denominator_calls + q + static_quotient;
++}
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -917,6 +917,11 @@
+ - **Fix:** Inspect the copied nullable function-pointer value instead of borrowing the field. Evaluate the original expression once; preserve present/absent polarity.
+ - **Regression:** Both truth tests and explicit null comparisons on a packed callback with positive/negative runtime cases are wired into the standard x86 compiler suite. The previous emitted Rust reports E0793; the repaired output matches native. All 116 standard x86 regressions passed with both repairs.
+ 
++### C2R-LNX-101: Freestanding signed division could emit hosted Rust panic calls
++- **Stage:** `translator/operators.rs::convert_binary_operator` applied checked, trap-based lowering to unsigned division and remainder only. Signed operations in the Linux freestanding target used Rust operators and generated out-of-line zero/overflow panic calls.
++- **Fix:** Extend the already scoped x86-64 Linux freestanding rule to signed integral operations. Preserve C-defined quotient, remainder, intermediate types, side effects, and const/hosted behavior. A zero divisor or an unrepresentable signed quotient traps without importing a Rust panic routine.
++- **Regression:** Native-vs-generated signed division and remainder fixtures span signs, widths, compound assignments, volatile storage, and a counted operand. The baseline emits zero and overflow panic imports. The regression requires an in-object trap and no such imports, executes only C-defined inputs, and runs in the standard x86 compiler suite.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
