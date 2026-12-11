@@ -1,0 +1,21 @@
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -907,6 +907,16 @@
+ - **Regression:** The previous checkpoint rejects the synthetic store at the stack marker. The standard runner passes all 114 cases after the patch. The linked synthetic oracle verifies the full written value, signed status, preserved RBX, and callee stack alignment. Unmodified generated Rust passes pinned strict Objtool.
+ - **Linux evidence:** A non-executed wrapper including the unchanged x86 `put_user` from the pinned Linux header generated Rust for ordinary 32-bit and 64-bit values. The object passes strict Objtool, and the expected calls match the corresponding native C object. These checks do not constitute a kernel boot or original suite pass.
+ 
++### C2R-LNX-099: Linux alternatives inputs lost their immediate contract
++- **Stage:** `translator/assembly.rs::convert_asm_inner` treated immediate inputs on the x86 alternatives block as generic registers. Rust also rejected the API-compatibility zero that Linux intentionally does not mention in either instruction.
++- **Fix:** In the narrow volatile freestanding Linux x86-64 alternatives form with a single output, both original metadata sections, and the leading immediate zero, emit proved integer constants as const operands. Mark only the unmentioned dummy immediate as consumed in a comment without adding an instruction or a register allocation.
++- **Regression:** Native fixture executes the old instruction with its expected 64-bit constant. Exact previous generated Rust fails `argument never used`; repaired generated Rust matches the native value. The regression does not exercise CPU-feature switching or represent a Linux suite run.
++
++### C2R-LNX-100: Testing a packed callback for null borrowed the field
++- **Stage:** `translator/mod.rs::match_bool` and the explicit null-comparison path emitted an Option method call that implicitly borrowed the packed function-pointer field with its natural alignment.
++- **Fix:** Inspect the copied nullable function-pointer value instead of borrowing the field. Evaluate the original expression once; preserve present/absent polarity.
++- **Regression:** Both truth tests and explicit null comparisons on a packed callback with positive/negative runtime cases are wired into the standard x86 compiler suite. The previous emitted Rust reports E0793; the repaired output matches native. All 116 standard x86 regressions passed with both repairs.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
+

@@ -1,0 +1,92 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -667,6 +667,11 @@
+     assert!(Fixture::details(&output).contains("only a value read of the x86-64 Linux stack register"));
+ }
+ 
++#[test]
++fn tied_asm_direct_call_selects_the_size_of_an_object_pointer() {
++    compare_tied_assembly_in("x86-tied-pointer-suffix", "pointer.c");
++}
++
+ fn compare_tied_assembly(source: &str) {
+     compare_tied_assembly_in("x86-asm-tied-output-place", source);
+ }
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1302,8 +1302,14 @@
+                     {
+                         let arg = self.ast_context.resolve_parens(size.expression);
+                         let fixed_size = match self.ast_context[arg].kind {
+-                            CExprKind::UnaryType(_, c_ast::UnTypeOp::SizeOf, _, ty) =>
+-                                self.ast_context.resolve_type(ty.ctype).kind.is_integral_type(),
++                            CExprKind::UnaryType(_, c_ast::UnTypeOp::SizeOf, _, ty) => {
++                                let kind = &self.ast_context.resolve_type(ty.ctype).kind;
++                                kind.is_integral_type() || matches!(kind, CTypeKind::Pointer(inner)
++                                    if !matches!(
++                                        self.ast_context.resolve_type(inner.ctype).kind,
++                                        CTypeKind::Function(..)
++                                    ))
++                            }
+                             _ => false,
+                         };
+                         let old_ref = format!("${{{}:c}}", outputs.len() + 1);
+diff --git a/vendor/c2rust/tests/integration/x86-tied-pointer-suffix/check.c b/vendor/c2rust/tests/integration/x86-tied-pointer-suffix/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-pointer-suffix/check.c
+@@ -0,0 +1,19 @@
++#include <stdint.h>
++
++extern void *pointer_result(void *const *);
++
++__asm__(".text\n"
++        ".globl c2rust_pointer_suffix_8\n"
++        ".type c2rust_pointer_suffix_8, @function\n"
++        "c2rust_pointer_suffix_8:\n"
++        "movq %rax, %rdx\n"
++        "addq $8, %rdx\n"
++        "movl $-7, %eax\n"
++        "ret\n"
++        ".size c2rust_pointer_suffix_8, .-c2rust_pointer_suffix_8\n");
++
++int main(void)
++{
++    const uintptr_t bits = UINT64_C(0x0000123456789ab0);
++    return (uintptr_t)pointer_result((void *const *)bits) != bits + 8;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-tied-pointer-suffix/pointer.c b/vendor/c2rust/tests/integration/x86-tied-pointer-suffix/pointer.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-pointer-suffix/pointer.c
+@@ -0,0 +1,11 @@
++register unsigned long stack_pointer asm("rsp");
++
++void *pointer_result(void *const *p)
++{
++    int status;
++    register unsigned long payload asm("%rdx");
++    asm volatile("call c2rust_pointer_suffix_%c[size]"
++                 : "=a"(status), "=r"(payload), "+r"(stack_pointer)
++                 : "0"(p), [size] "i"(sizeof(*p)) : "cc");
++    return status == -7 ? (void *)payload : (void *)0;
++}
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -895,6 +895,12 @@
+ - **Regression:** The 09:30 checkpoint rejects the new bound-output fixture at the stack marker; both the positive binding and the negative unbound-output test are in the standard Cargo suite. All 112 cases passed. The native and unedited generated objects retained both expected call relocations and passed pinned Objtool under frame pointers; the linked native oracle matched.
+ - **Linux evidence:** Synthetic execution and object evidence only. Replaying a production translation unit is a separate check, not an original test run or a kernel boot.
+ 
++### C2R-LNX-097: The size-selected x86 direct-call proof rejected object-pointer sizes
++- **Stage:** `c2rust-transpile/src/translator/assembly.rs::convert_asm_inner` limited the terminal suffix's `sizeof` operand to integral C types. An ordinary object pointer has a compile-time size and does not require evaluating or dereferencing its operand.
++- **Fix:** Admit C object and void pointer types in the existing narrow suffix proof; keep the proof's volatile literal-direct-call shape, bound registers, marker and single immediate constraints. Do not admit function pointers, variable-length arrays or arbitrary expressions.
++- **Regression:** The previous checkpoint fails the new pointer fixture at the stack marker. The standard runner passes all 113 cases after the patch. Untouched generated Rust matches the native pointer-derived value, retains the expected call relocation, and passes pinned Objtool on both fixture objects.
++- **Linux evidence:** Using the original unchanged Linux header and recorded kernel build flags, the preceding checkpoint reaches the pointer-valued probe after handling both integer-valued probes. The header probe is not part of the original Linux suite and is not executed in userspace.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
+

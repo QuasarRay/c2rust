@@ -1,0 +1,204 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -672,6 +672,11 @@
+     compare_tied_assembly_in("x86-tied-pointer-suffix", "pointer.c");
+ }
+ 
++#[test]
++fn tied_asm_store_call_preserves_data_stack_and_full_base_register() {
++    compare_tied_assembly_in("x86-tied-put-call", "store.c");
++}
++
+ fn compare_tied_assembly(source: &str) {
+     compare_tied_assembly_in("x86-asm-tied-output-place", source);
+ }
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1288,10 +1288,31 @@
+                 // A sole suffix reference can be renumbered because removing
+                 // the trailing marker leaves all real outputs unchanged. No
+                 // other textual register or immediate reference is permitted.
++                let normalize_suffix = |size: &AsmOperand, input_index| {
++                    let arg = self.ast_context.resolve_parens(size.expression);
++                    let fixed_size = match self.ast_context[arg].kind {
++                        CExprKind::UnaryType(_, c_ast::UnTypeOp::SizeOf, _, ty) => {
++                            let kind = &self.ast_context.resolve_type(ty.ctype).kind;
++                            kind.is_integral_type() || matches!(kind, CTypeKind::Pointer(inner)
++                                if !matches!(
++                                    self.ast_context.resolve_type(inner.ctype).kind,
++                                    CTypeKind::Function(..)
++                                ))
++                        }
++                        _ => false,
++                    };
++                    let index = retained.len() + input_index;
++                    let old_ref = format!("${{{}:c}}", outputs.len() + input_index);
++                    let new_ref = format!("${{{index}:c}}");
++                    asm.trim().strip_suffix(&old_ref).filter(|prefix| {
++                        fixed_size && is_direct_symbol_call(&format!("{prefix}0"))
++                    }).map(|prefix| (format!("{prefix}{new_ref}"), index))
++                };
++                let linux_freestanding = self.tcfg.emit_no_std
++                    && self.ast_context.target.contains("-linux");
+                 let normalized_suffix = match (retained, inputs) {
+                     ([status, value], [tied, size])
+-                        if self.tcfg.emit_no_std
+-                            && self.ast_context.target.contains("-linux")
++                        if linux_freestanding
+                             && matches!(status.constraints.as_str(), "=a" | "={ax}")
+                             && matches!(
+                                 value.constraints.as_str(),
+@@ -1300,23 +1321,19 @@
+                             && tied.constraints == "0"
+                             && size.constraints == "i" =>
+                     {
+-                        let arg = self.ast_context.resolve_parens(size.expression);
+-                        let fixed_size = match self.ast_context[arg].kind {
+-                            CExprKind::UnaryType(_, c_ast::UnTypeOp::SizeOf, _, ty) => {
+-                                let kind = &self.ast_context.resolve_type(ty.ctype).kind;
+-                                kind.is_integral_type() || matches!(kind, CTypeKind::Pointer(inner)
+-                                    if !matches!(
+-                                        self.ast_context.resolve_type(inner.ctype).kind,
+-                                        CTypeKind::Function(..)
+-                                    ))
+-                            }
+-                            _ => false,
+-                        };
+-                        let old_ref = format!("${{{}:c}}", outputs.len() + 1);
+-                        let new_ref = format!("${{{}:c}}", retained.len() + 1);
+-                        asm.trim().strip_suffix(&old_ref).filter(|prefix| {
+-                            fixed_size && is_direct_symbol_call(&format!("{prefix}0"))
+-                        }).map(|prefix| format!("{prefix}{new_ref}"))
++                        normalize_suffix(size, 1).map(|(template, index)| (template, index, false))
++                    }
++                    ([status], [tied, data, size])
++                        if linux_freestanding
++                            && matches!(status.constraints.as_str(), "=c" | "={cx}")
++                            && tied.constraints == "0"
++                            && matches!(data.constraints.as_str(), "a" | "{al}" | "{ax}" | "{eax}" | "{rax}")
++                            && size.constraints == "i"
++                            && matches!(clobbers, [clobber] if clobber == "ebx") =>
++                    {
++                        // This shape cannot allocate any real operand in RBX;
++                        // preserve the full physical register around the call.
++                        normalize_suffix(size, 2).map(|(template, index)| (template, index, true))
+                     }
+                     _ => None,
+                 };
+@@ -1350,8 +1367,10 @@
+             outputs
+         };
+ 
+-        let asm = if let Some(ref template) = suffix_template {
+-            immediates.insert(outputs.len() + 1, None);
++        let mut preserve_call_rbx = false;
++        let asm = if let Some((ref template, index, preserves_rbx)) = suffix_template {
++            immediates.insert(index, None);
++            preserve_call_rbx = preserves_rbx;
+             template.as_str()
+         } else {
+             asm
+@@ -1729,6 +1748,16 @@
+             }
+         }
+         rewritten_asm.push_str(&epilog);
++        if preserve_call_rbx {
++            // Reserve 16 bytes, not 8: the nested call keeps Rust's incoming
++            // assembly-stack alignment. All stack adjustments are balanced.
++            let (save, restore) = if att_syntax {
++                ("pushq %rbx\nsubq $8, %rsp", "addq $8, %rsp\npopq %rbx")
++            } else {
++                ("push rbx\nsub rsp, 8", "add rsp, 8\npop rbx")
++            };
++            rewritten_asm = format!("{save}\n{rewritten_asm}\n{restore}");
++        }
+ 
+         // Emit assembly template
+         for line in rewritten_asm.split('\n') {
+@@ -1977,6 +2006,9 @@
+             // generic register class can still allocate it. Dropping the
+             // clobber or using a generic scratch operand can silently
+             // violate the original assembly's register contract.
++            if preserve_call_rbx && clobber == "ebx" {
++                continue;
++            }
+             let quoted = format!("\"{}\"", clobber);
+             let clobber = if reg_is_reserved(&quoted, arch).is_some() {
+                 if renamed_clobber.is_none() {
+diff --git a/vendor/c2rust/tests/integration/x86-tied-put-call/check.c b/vendor/c2rust/tests/integration/x86-tied-put-call/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-put-call/check.c
+@@ -0,0 +1,36 @@
++extern int check_preserved(unsigned long long *, unsigned long long);
++
++__asm__(".text\n"
++        ".globl c2rust_store_8\n"
++        ".type c2rust_store_8, @function\n"
++        "c2rust_store_8:\n"
++        "movq %rsp, %rbx\n"
++        "andl $15, %ebx\n"
++        "cmpl $8, %ebx\n"
++        "jne 1f\n"
++        "movq %rax, (%rcx)\n"
++        "movl $-7, %ecx\n"
++        "ret\n"
++        "1: movl $-99, %ecx\n"
++        "ret\n"
++        ".size c2rust_store_8, .-c2rust_store_8\n"
++        ".globl check_preserved\n"
++        ".type check_preserved, @function\n"
++        "check_preserved:\n"
++        "pushq %rbx\n"
++        "movabsq $0x1234567890abcdef, %rbx\n"
++        "call translated_store\n"
++        "movabsq $0x1234567890abcdef, %rdx\n"
++        "cmpq %rdx, %rbx\n"
++        "je 2f\n"
++        "movl $-98, %eax\n"
++        "2: popq %rbx\n"
++        "ret\n"
++        ".size check_preserved, .-check_preserved\n");
++
++int main(void)
++{
++    unsigned long long out = 0;
++    const unsigned long long value = 0xabcdef0187654321ULL;
++    return check_preserved(&out, value) != -7 || out != value;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-tied-put-call/store.c b/vendor/c2rust/tests/integration/x86-tied-put-call/store.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-put-call/store.c
+@@ -0,0 +1,12 @@
++register unsigned long stack_pointer asm("rsp");
++
++int translated_store(unsigned long long *dst, unsigned long long value)
++{
++    register unsigned long long data asm("%rax") = value;
++    int status;
++    asm volatile("call c2rust_store_%c[size]"
++                 : "=c"(status), "+r"(stack_pointer)
++                 : "0"(dst), "r"(data), [size] "i"(sizeof(*dst))
++                 : "ebx");
++    return status;
++}
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -901,6 +901,12 @@
+ - **Regression:** The previous checkpoint fails the new pointer fixture at the stack marker. The standard runner passes all 113 cases after the patch. Untouched generated Rust matches the native pointer-derived value, retains the expected call relocation, and passes pinned Objtool on both fixture objects.
+ - **Linux evidence:** Using the original unchanged Linux header and recorded kernel build flags, the preceding checkpoint reaches the pointer-valued probe after handling both integer-valued probes. The header probe is not part of the original Linux suite and is not executed in userspace.
+ 
++### C2R-LNX-098: A size-selected x86 store call needs a distinct fixed-register and clobber proof
++- **Stage:** `c2rust-transpile/src/translator/assembly.rs::convert_asm_inner` treated the store form like an unknown write to the stack register. The call's destination and signed status share CX, the supplied value uses AX, and BX is a clobber. The read helper's predicate does not apply.
++- **Fix:** Match only the volatile Linux x86-64 freestanding direct-call shape with the two fixed real operands, one terminal size immediate, declared EBX clobber, and trailing dummy stack marker. Preserve all RBX bits across the call with balanced 16-byte stack use so the nested call retains its entry alignment. Keep the output tie and do not discard unrelated clobbers.
++- **Regression:** The previous checkpoint rejects the synthetic store at the stack marker. The standard runner passes all 114 cases after the patch. The linked synthetic oracle verifies the full written value, signed status, preserved RBX, and callee stack alignment. Unmodified generated Rust passes pinned strict Objtool.
++- **Linux evidence:** A non-executed wrapper including the unchanged x86 `put_user` from the pinned Linux header generated Rust for ordinary 32-bit and 64-bit values. The object passes strict Objtool, and the expected calls match the corresponding native C object. These checks do not constitute a kernel boot or original suite pass.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
+

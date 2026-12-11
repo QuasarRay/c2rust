@@ -1,0 +1,122 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -643,6 +643,11 @@
+     compare_tied_assembly_in("x86-asm-tied-opaque-pointer", "opaque.c");
+ }
+ 
++#[test]
++fn tied_asm_direct_call_preserves_accumulator_and_stack_contract() {
++    compare_tied_assembly_in("x86-tied-stack-call", "stack.c");
++}
++
+ fn compare_tied_assembly(source: &str) {
+     compare_tied_assembly_in("x86-asm-tied-output-place", source);
+ }
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1279,25 +1279,41 @@
+         // arbitrary declared register clobbers are absent: retain them below.
+         // This only handles a stack-balanced direct call with no textual
+         // reference to the output, not assignment to a fixed register.
+-        let outputs = match outputs {
+-            [output]
+-                if arch == Arch::X86_64
+-                    && is_volatile
+-                    && inputs.is_empty()
+-                    && output.constraints == "+r"
+-                    && is_direct_symbol_call(asm) =>
+-            {
+-                let expr = self.ast_context.resolve_parens(output.expression);
+-                match self.ast_context[expr].kind {
+-                    CExprKind::DeclRef(_, id, _)
+-                        if self.is_x86_64_linux_stack_register(&self.ast_context[id].kind) =>
+-                    {
+-                        &[]
+-                    }
+-                    _ => outputs,
+-                }
+-            }
+-            _ => outputs,
++        let outputs = if arch == Arch::X86_64
++            && is_volatile
++            && goto_target.is_none()
++            && is_direct_symbol_call(asm)
++        {
++            if let Some((marker, retained)) = outputs.split_last() {
++                // Appending the dummy output leaves the numeric tie unchanged.
++                // Accept only the established no-data call or a single explicit
++                // accumulator output tied to its input, never a generic register.
++                let supported = match (retained, inputs) {
++                    ([], []) => true,
++                    ([output], [input]) => {
++                        matches!(output.constraints.as_str(), "=a" | "={ax}")
++                            && input.constraints == "0"
++                    }
++                    _ => false,
++                };
++                if supported && marker.constraints == "+r" {
++                    let expr = self.ast_context.resolve_parens(marker.expression);
++                    match self.ast_context[expr].kind {
++                        CExprKind::DeclRef(_, id, _)
++                            if self.is_x86_64_linux_stack_register(&self.ast_context[id].kind) =>
++                        {
++                            retained
++                        }
++                        _ => outputs,
++                    }
++                } else {
++                    outputs
++                }
++            } else {
++                outputs
++            }
++        } else {
++            outputs
+         };
+ 
+         self.use_feature("asm");
+diff --git a/vendor/c2rust/tests/integration/x86-tied-stack-call/check.c b/vendor/c2rust/tests/integration/x86-tied-stack-call/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-stack-call/check.c
+@@ -0,0 +1,22 @@
++#include <stdint.h>
++
++extern int translated_stack_call(const void *);
++
++__asm__(".text\n"
++        ".globl c2rust_stack_width_thunk\n"
++        ".type c2rust_stack_width_thunk, @function\n"
++        "c2rust_stack_width_thunk:\n"
++        "shrq $32, %rax\n"
++        "ret\n"
++        ".size c2rust_stack_width_thunk, .-c2rust_stack_width_thunk\n");
++
++int main(void)
++{
++    const void *positive = (const void *)(uintptr_t)UINT64_C(0x0000123456789abc);
++    const void *negative = (const void *)(uintptr_t)UINT64_C(0xffffffeeaabbccdd);
++    if (translated_stack_call(positive) != 0x1234)
++        return 1;
++    if (translated_stack_call(negative) != -18)
++        return 2;
++    return translated_stack_call(0) != 0;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-tied-stack-call/stack.c b/vendor/c2rust/tests/integration/x86-tied-stack-call/stack.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-stack-call/stack.c
+@@ -0,0 +1,10 @@
++register unsigned long stack_pointer asm("rsp");
++
++int translated_stack_call(const void *p)
++{
++    int status;
++    asm volatile("call c2rust_stack_width_thunk"
++                 : "=a"(status), "+r"(stack_pointer)
++                 : "0"(p) : "cc");
++    return status;
++}
+

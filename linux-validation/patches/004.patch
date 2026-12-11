@@ -1,0 +1,92 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -653,6 +653,20 @@
+     compare_tied_assembly_in("x86-tied-suffixed-call", "call.c");
+ }
+ 
++#[test]
++fn tied_asm_direct_call_preserves_local_data_register_binding() {
++    compare_tied_assembly_in("x86-tied-suffixed-call", "binding.c");
++}
++
++#[test]
++fn tied_asm_direct_call_rejects_an_unbound_data_register() {
++    let fixture = Fixture::new("x86-tied-suffixed-call");
++    let original = fixture.copy_source("unbound.c");
++    let output = fixture.translate(&original, OPTIMIZED, &[], "unbound");
++    assert!(!output.status.success());
++    assert!(Fixture::details(&output).contains("only a value read of the x86-64 Linux stack register"));
++}
++
+ fn compare_tied_assembly(source: &str) {
+     compare_tied_assembly_in("x86-asm-tied-output-place", source);
+ }
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1293,7 +1293,10 @@
+                         if self.tcfg.emit_no_std
+                             && self.ast_context.target.contains("-linux")
+                             && matches!(status.constraints.as_str(), "=a" | "={ax}")
+-                            && matches!(value.constraints.as_str(), "=d" | "={dx}")
++                            && matches!(
++                                value.constraints.as_str(),
++                                "=d" | "={dl}" | "={dx}" | "={edx}" | "={rdx}"
++                            )
+                             && tied.constraints == "0"
+                             && size.constraints == "i" =>
+                     {
+diff --git a/vendor/c2rust/tests/integration/x86-tied-suffixed-call/binding.c b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/binding.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/binding.c
+@@ -0,0 +1,13 @@
++register unsigned long stack_pointer asm("rsp");
++
++#define CALL_RESULT(p) ({ \
++    int status; \
++    register unsigned long payload asm("%rdx"); \
++    asm volatile("call c2rust_suffix_%c[size]" \
++                 : "=a"(status), "=r"(payload), "+r"(stack_pointer) \
++                 : "0"(p), [size] "i"(sizeof(*(p))) : "cc"); \
++    status == -7 ? payload : 0; \
++})
++
++unsigned long symbol_for_u32(const unsigned int *p) { return CALL_RESULT(p); }
++unsigned long symbol_for_u64(const unsigned long long *p) { return CALL_RESULT(p); }
+diff --git a/vendor/c2rust/tests/integration/x86-tied-suffixed-call/unbound.c b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/unbound.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/unbound.c
+@@ -0,0 +1,13 @@
++register unsigned long stack_pointer asm("rsp");
++
++#define CALL_RESULT(p) ({ \
++    int status; \
++    unsigned long payload; \
++    asm volatile("call c2rust_suffix_%c[size]" \
++                 : "=a"(status), "=r"(payload), "+r"(stack_pointer) \
++                 : "0"(p), [size] "i"(sizeof(*(p))) : "cc"); \
++    status == -7 ? payload : 0; \
++})
++
++unsigned long symbol_for_u32(const unsigned int *p) { return CALL_RESULT(p); }
++unsigned long symbol_for_u64(const unsigned long long *p) { return CALL_RESULT(p); }
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -889,6 +889,12 @@
+ - **Regression:** `tied_asm_direct_call_selects_size_suffix_and_preserves_fixed_outputs` runs in the standard shell-free Cargo suite. The 09:00 patched baseline rejects the new fixture with the stack-register write diagnostic; the repaired compiler passes all 110 x86 integration cases. The native and unedited generated objects both carry the two expected call relocations, preserve full-width pointer-derived payload and signed accumulator status, and pass pinned Linux Objtool with `--stackval --static-call --uaccess --werror`. The output SHA-256 agrees before and after compilation and execution.
+ - **Linux evidence:** Synthetic fixture only. Using the local fixed-register-variable declaration with a generic GNU `=r` output instead of explicit `=d` still fails C2Rust while native Clang passes. Original Linux `get_user` translation and perf tests remain unverified.
+ 
++### C2R-LNX-096: An explicitly bound data-register alias was rejected by the direct-call proof
++- **Stage:** Clang's exporter preserved the local GNU register binding correctly. `c2rust-transpile/src/translator/assembly.rs::convert_asm_inner` recognized only `=d` and `={dx}` in the direct-call proof, rejecting the exporter spelling `={rdx}`.
++- **Fix:** Admit the existing x86 data-register width aliases without choosing a register for an unbound `=r` output. Keep the existing target, immediate, trailing-stack-marker and fixed-accumulator guards.
++- **Regression:** The 09:30 checkpoint rejects the new bound-output fixture at the stack marker; both the positive binding and the negative unbound-output test are in the standard Cargo suite. All 112 cases passed. The native and unedited generated objects retained both expected call relocations and passed pinned Objtool under frame pointers; the linked native oracle matched.
++- **Linux evidence:** Synthetic execution and object evidence only. Replaying a production translation unit is a separate check, not an original test run or a kernel boot.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
+

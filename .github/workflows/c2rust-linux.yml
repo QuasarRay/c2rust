@@ -1,0 +1,125 @@
+name: Linux tests on C2Rust output
+on:
+  push:
+    branches: [linux-validation]
+  pull_request:
+    branches: [linux-validation]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: pwsh
+    working-directory: linux
+
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+  POWERSHELL_UPDATECHECK: 'Off'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c2rust-linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  original-linux-tests:
+    name: Original Linux ${{ matrix.suite }} tests on linked Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [printf, sysctl, uuid, uuid-fortified, string, string-fortified, base64, base64-fortified, glob, kfifo, string-helpers, seq-buf, sort, gcd, int-pow, int-sqrt, rational, list-sort, int-log, cmdline, polynomial, prime-numbers, linear-ranges, ratelimit, hexdump-builtin, hexdump-builtin-fortified, bitmap-builtin, bitmap-str-builtin, kstrtox-builtin, xarray-builtin, rbtree-builtin, xarray-multi-builtin, interval-tree-builtin, crc16, crc32, crc32-scalar, memcat-p-builtin, objagg-builtin, parman-builtin, cpumask-wide, prandom, checksum, kernel-entry, kernel-init-task, alloc-format, workqueue, workqueue-ww-mutex, curve25519]
+    env:
+      PINNED_LINUX: 5c986616994475d0e5f56f22dfddd2fadcd2c07b
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+      CARGO_BUILD_JOBS: '3'
+      JOBS: '4'
+      QEMU_TIMEOUT: '420'
+    steps:
+      - name: Check out migration source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check out unchanged Linux v7.3.8
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: QuasarRay/linux
+          ref: 5c986616994475d0e5f56f22dfddd2fadcd2c07b
+          path: linux
+          persist-credentials: false
+      - name: Restore pinned compiler and ordered repair patches
+        working-directory: .
+        run: |
+          ./linux-validation/Restore-Compiler.ps1 -LinuxSource ./linux
+          New-Item -ItemType Directory -Force ./linux/.github | Out-Null
+          Copy-Item -LiteralPath ./.github/c2rust-ci -Destination ./linux/.github/c2rust-ci -Recurse
+      - name: Install build and guest dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          sudo apt-get update
+          $packages = @(
+            'build-essential','cmake','pkg-config','binutils','clang-19','llvm-19','llvm-19-dev',
+            'libclang-19-dev','libclang-cpp19-dev','bc','bison','flex','libelf-dev','libssl-dev',
+            'python3','qemu-system-x86','seabios','xz-utils',
+            'busybox-static','cpio','perl','gawk','diffutils','libc-bin','coreutils'
+          )
+          sudo apt-get install -y --no-install-recommends @packages
+      - name: Resolve original Linux pin
+        run: |
+          git cat-file -e "$env:PINNED_LINUX^{commit}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git fetch --no-tags --depth=1 origin $env:PINNED_LINUX
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch the original Linux pin' }
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          git diff --exit-code $env:PINNED_LINUX HEAD -- . ':!.github/c2rust-ci' ':!.github/workflows/c2rust-linux.yml' ':!vendor/c2rust'
+      - name: Install pinned Rust and bindgen
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rust-src
+          $env:LIBCLANG_PATH = '/usr/lib/llvm-19/lib'
+          cargo install bindgen-cli --version 0.71.1 --locked --root "$env:RUNNER_TEMP/c2rust-bindgen"
+          "$env:RUNNER_TEMP/c2rust-bindgen/bin" >> $env:GITHUB_PATH
+      - name: Build C2Rust and require Linux Objtool before the test suites
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:CARGO_TARGET_DIR = "${PWD}/.c2rust-work/cargo"
+          $env:LLVM_CONFIG_PATH = (Get-Command llvm-config-19).Source
+          $env:CLANG_PATH = (Get-Command clang-19).Source
+          $env:LIBCLANG_PATH = '/usr/lib/llvm-19/lib'
+          $env:CMAKE_LLVM_DIR = & $env:LLVM_CONFIG_PATH --cmakedir
+          $env:CMAKE_CLANG_DIR = '/usr/lib/llvm-19/lib/cmake/clang'
+          cargo build --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --bins
+          & ./.github/c2rust-ci/Test-InlineAsmObjtool.ps1 `
+            -LinuxSource $PWD.Path `
+            -Compiler "$env:CARGO_TARGET_DIR/debug/c2rust-transpile" `
+            -Clang $env:CLANG_PATH `
+            -Evidence "${PWD}/.c2rust-work/${{ matrix.suite }}/evidence/asm-objtool"
+          cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust-transpile --lib
+          cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust-asm-casts --lib
+          cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --features modern-linux-varargs-tests
+          $derive = Get-ChildItem "$env:CARGO_TARGET_DIR/debug" -Recurse -File -Filter 'libc2rust_bitfields_derive*.so' |
+            Select-Object -First 1
+          if (-not $derive) { throw 'Could not find C2Rust bitfield proc macro' }
+          "C2RUST_BITFIELDS_DERIVE=$($derive.FullName)" >> $env:GITHUB_ENV
+      - name: Translate, relink, and boot original tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: ./.github/c2rust-ci/Run-LinuxValidation.ps1 -Suite $env:SUITE
+      - name: Upload original test and linker evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: original-linux-${{ matrix.suite }}-evidence
+          path: |
+            linux/.c2rust-work/${{ matrix.suite }}/evidence/**/*.log
+            linux/.c2rust-work/${{ matrix.suite }}/evidence/**/*.ktap
+            linux/.c2rust-work/${{ matrix.suite }}/evidence/**/*.sha256
+            linux/.c2rust-work/${{ matrix.suite }}/evidence/*.config
+            linux/.c2rust-work/${{ matrix.suite }}/evidence/build-source.txt
+          include-hidden-files: true
+          if-no-files-found: warn

@@ -1,0 +1,17 @@
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -877,6 +877,12 @@
+ because Rust can provide alignment of its own. The original perf unit
+ remains fail-closed pending a proved calling and register contract.
+ 
++### C2R-LNX-094: A trailing x86 stack marker blocked a literal call with one tied accumulator
++- **Stage:** `c2rust-transpile/src/translator/assembly.rs::convert_asm_inner` recognized a dummy RSP output only on no-data direct calls. The extra marker on a literal call with one fixed accumulator tie reached ordinary write-back lowering and was rejected.
++- **Scope:** Accept only a volatile, literal direct-symbol call with no goto, one fixed accumulator output tied to input zero, and an unreferenced final `+r` output bound to the Linux stack-register declaration. Keep the original tied-width conversion, real outputs and clobbers. Do not equate arbitrary stack-pointer writes or a general register choice with a marker.
++- **Regression:** `tied_asm_direct_call_preserves_accumulator_and_stack_contract` is part of the standard Cargo test runner. Exact baseline `2852ffed3` rejected the fixture with “only a value read of the x86-64 Linux stack register is supported”. The patched compiler passed all 109 test cases in `cargo test --locked -p c2rust --test freestanding_x86_regressions`. The unmodified generated Rust matched the original C oracle for positive, negative and zero values. Both objects use the same frame setup, accumulator transfer and call relocation under frame pointers, and both passed pinned Objtool with `--stackval --static-call --uaccess --werror`. The prior explicit stack-write control still failed translation.
++- **Linux evidence:** Synthetic fixture only. No original perf translation, boot, or kernel suite passed in this step. The original `get_user` symbol immediate and additional fixed output remain open.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
+

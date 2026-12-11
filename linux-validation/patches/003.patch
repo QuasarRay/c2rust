@@ -1,0 +1,161 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -648,6 +648,11 @@
+     compare_tied_assembly_in("x86-tied-stack-call", "stack.c");
+ }
+ 
++#[test]
++fn tied_asm_direct_call_selects_size_suffix_and_preserves_fixed_outputs() {
++    compare_tied_assembly_in("x86-tied-suffixed-call", "call.c");
++}
++
+ fn compare_tied_assembly(source: &str) {
+     compare_tied_assembly_in("x86-asm-tied-output-place", source);
+ }
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1279,16 +1279,39 @@
+         // arbitrary declared register clobbers are absent: retain them below.
+         // This only handles a stack-balanced direct call with no textual
+         // reference to the output, not assignment to a fixed register.
++        let mut suffix_template = None;
+         let outputs = if arch == Arch::X86_64
+             && is_volatile
+             && goto_target.is_none()
+-            && is_direct_symbol_call(asm)
+         {
+             if let Some((marker, retained)) = outputs.split_last() {
+-                // Appending the dummy output leaves the numeric tie unchanged.
+-                // Accept only the established no-data call or a single explicit
+-                // accumulator output tied to its input, never a generic register.
+-                let supported = match (retained, inputs) {
++                // A sole suffix reference can be renumbered because removing
++                // the trailing marker leaves all real outputs unchanged. No
++                // other textual register or immediate reference is permitted.
++                let normalized_suffix = match (retained, inputs) {
++                    ([status, value], [tied, size])
++                        if self.tcfg.emit_no_std
++                            && self.ast_context.target.contains("-linux")
++                            && matches!(status.constraints.as_str(), "=a" | "={ax}")
++                            && matches!(value.constraints.as_str(), "=d" | "={dx}")
++                            && tied.constraints == "0"
++                            && size.constraints == "i" =>
++                    {
++                        let arg = self.ast_context.resolve_parens(size.expression);
++                        let fixed_size = match self.ast_context[arg].kind {
++                            CExprKind::UnaryType(_, c_ast::UnTypeOp::SizeOf, _, ty) =>
++                                self.ast_context.resolve_type(ty.ctype).kind.is_integral_type(),
++                            _ => false,
++                        };
++                        let old_ref = format!("${{{}:c}}", outputs.len() + 1);
++                        let new_ref = format!("${{{}:c}}", retained.len() + 1);
++                        asm.trim().strip_suffix(&old_ref).filter(|prefix| {
++                            fixed_size && is_direct_symbol_call(&format!("{prefix}0"))
++                        }).map(|prefix| format!("{prefix}{new_ref}"))
++                    }
++                    _ => None,
++                };
++                let literal_call = is_direct_symbol_call(asm) && match (retained, inputs) {
+                     ([], []) => true,
+                     ([output], [input]) => {
+                         matches!(output.constraints.as_str(), "=a" | "={ax}")
+@@ -1296,12 +1319,14 @@
+                     }
+                     _ => false,
+                 };
++                let supported = literal_call || normalized_suffix.is_some();
+                 if supported && marker.constraints == "+r" {
+                     let expr = self.ast_context.resolve_parens(marker.expression);
+                     match self.ast_context[expr].kind {
+                         CExprKind::DeclRef(_, id, _)
+                             if self.is_x86_64_linux_stack_register(&self.ast_context[id].kind) =>
+                         {
++                            suffix_template = normalized_suffix;
+                             retained
+                         }
+                         _ => outputs,
+@@ -1314,6 +1339,13 @@
+             }
+         } else {
+             outputs
++        };
++
++        let asm = if let Some(ref template) = suffix_template {
++            immediates.insert(outputs.len() + 1, None);
++            template.as_str()
++        } else {
++            asm
+         };
+ 
+         self.use_feature("asm");
+diff --git a/vendor/c2rust/tests/integration/x86-tied-suffixed-call/call.c b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/call.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/call.c
+@@ -0,0 +1,13 @@
++register unsigned long stack_pointer asm("rsp");
++
++#define CALL_RESULT(p) ({ \
++    int status; \
++    unsigned long payload; \
++    asm volatile("call c2rust_suffix_%c[size]" \
++                 : "=a"(status), "=d"(payload), "+r"(stack_pointer) \
++                 : "0"(p), [size] "i"(sizeof(*(p))) : "cc"); \
++    status == -7 ? payload : 0; \
++})
++
++unsigned long symbol_for_u32(const unsigned int *p) { return CALL_RESULT(p); }
++unsigned long symbol_for_u64(const unsigned long long *p) { return CALL_RESULT(p); }
+diff --git a/vendor/c2rust/tests/integration/x86-tied-suffixed-call/check.c b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-tied-suffixed-call/check.c
+@@ -0,0 +1,29 @@
++#include <stdint.h>
++
++extern unsigned long symbol_for_u32(const unsigned int *);
++extern unsigned long symbol_for_u64(const unsigned long long *);
++
++__asm__(".text\n"
++        ".globl c2rust_suffix_4\n"
++        ".type c2rust_suffix_4, @function\n"
++        "c2rust_suffix_4:\n"
++        "movq %rax, %rdx\n"
++        "addq $4, %rdx\n"
++        "movl $-7, %eax\n"
++        "ret\n"
++        ".size c2rust_suffix_4, .-c2rust_suffix_4\n"
++        ".globl c2rust_suffix_8\n"
++        ".type c2rust_suffix_8, @function\n"
++        "c2rust_suffix_8:\n"
++        "movq %rax, %rdx\n"
++        "addq $8, %rdx\n"
++        "movl $-7, %eax\n"
++        "ret\n"
++        ".size c2rust_suffix_8, .-c2rust_suffix_8\n");
++
++int main(void)
++{
++    uintptr_t bits = UINT64_C(0x0000123456789abc);
++    return symbol_for_u32((const unsigned int *)bits) != bits + 4
++        || symbol_for_u64((const unsigned long long *)bits) != bits + 8;
++}
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -883,6 +883,12 @@
+ - **Regression:** `tied_asm_direct_call_preserves_accumulator_and_stack_contract` is part of the standard Cargo test runner. Exact baseline `2852ffed3` rejected the fixture with “only a value read of the x86-64 Linux stack register is supported”. The patched compiler passed all 109 test cases in `cargo test --locked -p c2rust --test freestanding_x86_regressions`. The unmodified generated Rust matched the original C oracle for positive, negative and zero values. Both objects use the same frame setup, accumulator transfer and call relocation under frame pointers, and both passed pinned Objtool with `--stackval --static-call --uaccess --werror`. The prior explicit stack-write control still failed translation.
+ - **Linux evidence:** Synthetic fixture only. No original perf translation, boot, or kernel suite passed in this step. The original `get_user` symbol immediate and additional fixed output remain open.
+ 
++### C2R-LNX-095: A size immediate inside a direct x86 call symbol kept the dummy stack output live
++- **Stage:** `c2rust-transpile/src/translator/assembly.rs::convert_asm_inner` only allowed a literal symbol in its narrow direct-call recognition. A single terminal GNU `%c` integer-size suffix and a second fixed data output sent the marker to ordinary write-back lowering.
++- **Scope:** Recognize only the volatile Linux x86-64 freestanding form with a tied accumulator, explicitly fixed data output, trailing Linux stack marker, and a sole terminal `sizeof` integral-type immediate. Remove the marker and renumber that sole immediate. Retain the C size as a Rust asm constant and preserve the declared real outputs and clobbers. Do not silently relax general registers or unrelated template expressions.
++- **Regression:** `tied_asm_direct_call_selects_size_suffix_and_preserves_fixed_outputs` runs in the standard shell-free Cargo suite. The 09:00 patched baseline rejects the new fixture with the stack-register write diagnostic; the repaired compiler passes all 110 x86 integration cases. The native and unedited generated objects both carry the two expected call relocations, preserve full-width pointer-derived payload and signed accumulator status, and pass pinned Linux Objtool with `--stackval --static-call --uaccess --werror`. The output SHA-256 agrees before and after compilation and execution.
++- **Linux evidence:** Synthetic fixture only. Using the local fixed-register-variable declaration with a generic GNU `=r` output instead of explicit `=d` still fails C2Rust while native Clang passes. Original Linux `get_user` translation and perf tests remain unverified.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
+

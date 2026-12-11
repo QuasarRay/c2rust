@@ -1,0 +1,152 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -677,6 +677,16 @@
+     compare_tied_assembly_in("x86-tied-put-call", "store.c");
+ }
+ 
++#[test]
++fn alternative_metadata_uses_immediates_without_a_dummy_register() {
++    Fixture::new("x86-alt-constant").compare("alternative.c", KERNEL, &[]);
++}
++
++#[test]
++fn packed_function_pointer_conditions_read_by_value() {
++    Fixture::new("x86-packed-callback").compare("packed.c", KERNEL, &[]);
++}
++
+ fn compare_tied_assembly(source: &str) {
+     compare_tied_assembly_in("x86-asm-tied-output-place", source);
+ }
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1268,6 +1268,32 @@
+                         )
+                     })?;
+                     immediates.insert(idx, Some(address));
++                }
++            }
++        }
++
++        // Linux alternative_io starts its inputs with an API-compatibility
++        // immediate zero. Keep actual immediate operands as constants; using
++        // registers changes the replacement instruction encoding and lifetime.
++        let alternative_immediates = self.tcfg.emit_no_std
++            && arch == Arch::X86_64
++            && self.ast_context.target.contains("-linux")
++            && is_volatile
++            && goto_target.is_none()
++            && outputs.len() == 1
++            && asm.contains("# ALT: oldinstr")
++            && asm.contains(".pushsection .altinstructions")
++            && asm.contains(".pushsection .altinstr_replacement")
++            && inputs.first().is_some_and(|arg| {
++                arg.constraints == "i" && matches!(
++                    self.ast_context[self.ast_context.resolve_parens(arg.expression)].kind,
++                    CExprKind::Literal(_, CLiteral::Integer(0, _))
++                )
++            });
++        if alternative_immediates {
++            for (index, input) in inputs.iter().enumerate() {
++                if input.constraints == "i" && self.is_static_integer_expression(input.expression) {
++                    immediates.insert(outputs.len() + index, None);
+                 }
+             }
+         }
+@@ -1736,7 +1762,10 @@
+             if let Some(condition) = operand.condition {
+                 rewritten_asm.push_str(&format!("\n{condition} {{{idx}}}"));
+             } else if matches!(arch, Arch::X86 | Arch::X86_64)
+-                && (operand.mem_only || empty_register_barrier)
++                && (operand.mem_only || empty_register_barrier
++                    || (alternative_immediates && operand.in_expr.is_some_and(
++                        |(original, _)| original == outputs.len() && immediates.contains_key(&original)
++                    )))
+                 && operand.is_positional()
+                 && !referenced[idx]
+             {
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/mod.rs b/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
+@@ -3495,9 +3495,9 @@
+                     Ok(WithStmts::new_val(
+                         if self.ast_context.is_function_pointer(ptr_type) {
+                             if negated {
+-                                mk().method_call_expr(e, "is_some", vec![])
++                                syn::parse_quote!(matches!({ #e }, ::core::option::Option::Some(_)))
+                             } else {
+-                                mk().method_call_expr(e, "is_none", vec![])
++                                syn::parse_quote!(matches!({ #e }, ::core::option::Option::None))
+                             }
+                         } else {
+                             // TODO: `pointer::is_null` becomes stably const in Rust 1.84.
+@@ -6010,9 +6010,9 @@
+ 
+         Ok(if self.ast_context.is_function_pointer(ty_id) {
+             if target {
+-                mk().method_call_expr(val, "is_some", vec![])
++                syn::parse_quote!(matches!({ #val }, ::core::option::Option::Some(_)))
+             } else {
+-                mk().method_call_expr(val, "is_none", vec![])
++                syn::parse_quote!(matches!({ #val }, ::core::option::Option::None))
+             }
+         } else if ty.is_pointer() {
+             // TODO: `pointer::is_null` becomes stably const in Rust 1.84.
+diff --git a/vendor/c2rust/tests/integration/x86-alt-constant/alternative.c b/vendor/c2rust/tests/integration/x86-alt-constant/alternative.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-alt-constant/alternative.c
+@@ -0,0 +1,17 @@
++unsigned long alternative_constant(void)
++{
++    unsigned long result;
++    asm volatile("# ALT: oldinstr\n"
++                 "771: movq %2,%0\n"
++                 "772:\n"
++                 ".pushsection .altinstructions,\"a\"\n"
++                 ".long 771b - .\n"
++                 ".long 774f - .\n"
++                 ".popsection\n"
++                 ".pushsection .altinstr_replacement,\"ax\"\n"
++                 "774: movq %3,%0\n"
++                 ".popsection\n"
++                 : "=r"(result)
++                 : "i"(0), "i"(0x123456789abUL), "i"(0xfedcba98765UL));
++    return result;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-alt-constant/check.c b/vendor/c2rust/tests/integration/x86-alt-constant/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-alt-constant/check.c
+@@ -0,0 +1,2 @@
++extern unsigned long alternative_constant(void);
++int main(void) { return alternative_constant() != 0x123456789abUL; }
+diff --git a/vendor/c2rust/tests/integration/x86-packed-callback/check.c b/vendor/c2rust/tests/integration/x86-packed-callback/check.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-packed-callback/check.c
+@@ -0,0 +1,4 @@
++extern int checked_dispatch(int, int);
++int main(void) {
++    return checked_dispatch(1, 41) != 42 || checked_dispatch(0, 17) != 5;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-packed-callback/packed.c b/vendor/c2rust/tests/integration/x86-packed-callback/packed.c
+new file mode 100644
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-packed-callback/packed.c
+@@ -0,0 +1,13 @@
++typedef int (*action)(int);
++struct __attribute__((packed, aligned(8))) callbacks {
++    unsigned char guard;
++    action copy;
++};
++static int increment(int x) { return x + 1; }
++int checked_dispatch(int choose, int x)
++{
++    struct callbacks entry = { 5, choose ? increment : (action)0 };
++    if (entry.copy)
++        return entry.copy(x);
++    return entry.copy == 0 ? entry.guard : -1;
++}
+
