@@ -1,0 +1,173 @@
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/pointers.rs b/vendor/c2rust/c2rust-transpile/src/translator/pointers.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/pointers.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/pointers.rs
+@@ -426,26 +426,25 @@
+     /// Freestanding x86-64 C sometimes constructs numeric sentinels by
+     /// offsetting a void pointer cast from an integer. There is no allocation
+     /// or provenance to which Rust's in-bounds ptr::offset can apply.
+-    pub(super) fn convert_integer_address_offset(
++    pub(super) fn integer_address_offset_parts(
+         &self,
+-        ctx: ExprContext,
+         op: c_ast::BinOp,
+         result: CQualTypeId,
+         lhs: CExprId,
+         rhs: CExprId,
+-    ) -> TranslationResult<Option<WithStmts<Box<Expr>>>> {
++    ) -> Option<(CExprId, CExprId)> {
+         let ast = &self.ast_context;
+         if !self.tcfg.emit_no_std || !ast.target.starts_with("x86_64-")
+             || !ast.target.contains("-linux")
+             || !matches!(op, c_ast::BinOp::Add | c_ast::BinOp::Subtract)
+         {
+-            return Ok(None);
++            return None;
+         }
+         let CTypeKind::Pointer(pointee) = ast.resolve_type(result.ctype).kind else {
+-            return Ok(None);
++            return None;
+         };
+         if !matches!(ast.resolve_type(pointee.ctype).kind, CTypeKind::Void) {
+-            return Ok(None);
++            return None;
+         }
+         let numeric = |expr: CExprId| match ast[ast.resolve_parens(expr)].kind {
+             CExprKind::ExplicitCast(_, inner, CastKind::IntegralToPointer, _, _)
+@@ -455,14 +454,28 @@
+         let (base, delta) = if let Some(base) = numeric(lhs) {
+             (base, rhs)
+         } else if matches!(op, c_ast::BinOp::Add) {
+-            let Some(base) = numeric(rhs) else { return Ok(None) };
++            let base = numeric(rhs)?;
+             (base, lhs)
+         } else {
+-            return Ok(None);
++            return None;
+         };
+         if !self.is_static_integer_expression(delta) {
+-            return Ok(None);
++            return None;
+         }
++        Some((base, delta))
++    }
++
++    pub(super) fn convert_integer_address_offset(
++        &self,
++        ctx: ExprContext,
++        op: c_ast::BinOp,
++        result: CQualTypeId,
++        lhs: CExprId,
++        rhs: CExprId,
++    ) -> TranslationResult<Option<WithStmts<Box<Expr>>>> {
++        let Some((base, delta)) = self.integer_address_offset_parts(op, result, lhs, rhs) else {
++            return Ok(None);
++        };
+         let base = self.convert_expr(ctx.used(), base, None)?;
+         let delta = self.convert_expr(ctx.used(), delta, None)?;
+         let ty = self.convert_type(result.ctype)?;
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/mod.rs b/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
+@@ -1955,12 +1955,16 @@
+                 ImplicitCast(_, _, PointerToIntegral, _, _)
+                 | ExplicitCast(_, _, PointerToIntegral, _, _) => return true,
+ 
+-                Binary(typ, op, _, _, _, _) => {
++                Binary(typ, op, lhs, rhs, _, _) => {
+                     let problematic_op = matches!(op, Add | Subtract | Multiply | Divide | Modulus);
+ 
+                     if problematic_op {
+                         let k = &self.ast_context.resolve_type(typ.ctype).kind;
+-                        if k.is_pointer()
++                        // Reuse the lowering's proof: only an explicit
++                        // integer-origin void pointer with a constant byte offset
++                        // is representable without allocating or dereferencing.
++                        if (k.is_pointer()
++                            && self.integer_address_offset_parts(op, typ, lhs, rhs).is_none())
+                             || (k.is_unsigned_integral_type()
+                                 && !(self.tcfg.emit_no_std
+                                     && matches!(op, Add | Subtract | Multiply | Divide | Modulus)
+diff --git a/vendor/c2rust/tests/integration/freestanding-integer-address-offset/address_offset.c b/vendor/c2rust/tests/integration/freestanding-integer-address-offset/address_offset.c
+--- a/vendor/c2rust/tests/integration/freestanding-integer-address-offset/address_offset.c
++++ b/vendor/c2rust/tests/integration/freestanding-integer-address-offset/address_offset.c
+@@ -11,3 +11,30 @@
+ {
+     return (unsigned long)((void *)0x140 - 0x20UL);
+ }
++
++struct link {
++    struct link *next, *prev;
++};
++struct work_marker {
++    struct { struct link entry; } work;
++    struct { void *next; } timer;
++};
++static struct work_marker job = {
++    .work.entry = { &job.work.entry, &job.work.entry },
++    .timer.next = (void *)0x300 + DELTA,
++};
++
++unsigned long saved_timer(void)
++{
++    if (job.work.entry.next != &job.work.entry ||
++        job.work.entry.prev != &job.work.entry)
++        return 0;
++    return (unsigned long)job.timer.next;
++}
++
++static int real_items[2] = { 11, 23 };
++
++int actual_object_offset(void)
++{
++    return *(int *)((void *)real_items + sizeof(int));
++}
+diff --git a/vendor/c2rust/tests/integration/freestanding-integer-address-offset/check.c b/vendor/c2rust/tests/integration/freestanding-integer-address-offset/check.c
+--- a/vendor/c2rust/tests/integration/freestanding-integer-address-offset/check.c
++++ b/vendor/c2rust/tests/integration/freestanding-integer-address-offset/check.c
+@@ -1,6 +1,9 @@
+ extern unsigned long saved_address(void);
+ extern unsigned long subtracted_address(void);
++extern unsigned long saved_timer(void);
++extern int actual_object_offset(void);
+ int main(void)
+ {
+-    return saved_address() != 0xdead000000000122UL || subtracted_address() != 0x120UL;
++    return saved_address() != 0xdead000000000122UL || subtracted_address() != 0x120UL ||
++           saved_timer() != 0xdead000000000300UL || actual_object_offset() != 23;
+ }
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -835,6 +835,16 @@
+ }
+ 
+ #[test]
++fn integer_origin_void_pointer_sentinels_need_no_hosted_constructor() {
++    let fixture = Fixture::new("freestanding-integer-address-offset");
++    let source = fixture.compare("address_offset.c", KERNEL, &[]);
++    let symbols = fixture.symbols(&["-a"], "translated.o");
++    assert!(!symbols.contains("run_static_initializers"), "{symbols}");
++    let rust = fs::read_to_string(source).unwrap();
++    assert!(rust.contains(".wrapping_add(") && rust.contains(".offset("), "{rust}");
++}
++
++#[test]
+ fn freestanding_static_pointer_choice_keeps_null_and_symbol_relocation() {
+     let fixture = Fixture::new("x86-freestanding-static-pointer-choice");
+     fixture.compare("choice.c", KERNEL, &[]);
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -929,6 +929,12 @@
+ - **Regression:** The existing `static_integer_tables_do_not_require_hosted_constructors` Cargo test includes the perf initializer shape and a remainder. Its native-vs-translated oracle checks the values and rejects a hosted constructor. The same fixture is runnable through its standalone runner.
+ - **Still open:** The same Linux translation unit also initializes `perf_sched_work` with an integer-derived void-pointer sentinel. This patch does not change pointer lowering or claim the full object passed the hosted no-constructor gate.
+ 
++### C2R-LNX-103: Integer-origin timer sentinels fell back to a hosted constructor
++- **Stage:** `translator/mod.rs::static_initializer_is_uncompilable_except` rejected all pointer arithmetic, even the numeric GNU void-pointer case already supported by `translator/pointers.rs::convert_integer_address_offset`.
++- **Production input:** Unchanged Linux `kernel/events/core.c` declares `perf_sched_work` using a timer-list marker equivalent to `(void *)0x300 + POISON_POINTER_DELTA`. Linux needs that marker initialized in the file, not by a hosted constructor.
++- **Fix:** Share one proof predicate between classification and lowering. On x86-64 Linux freestanding, only an explicit integer-origin void pointer with an integer-constant byte adjustment uses integer address arithmetic. Real object pointers retain their original pointer-offset path.
++- **Regression:** The standard freestanding Cargo suite checks native parity for a self-linked aggregate with a numeric marker, no hosted initializer symbol, and retention of real object pointer offsets. The compiler without this repair emits a hosted initializer for the same fixture.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
