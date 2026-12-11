@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('printf', 'sysctl', 'uuid', 'uuid-fortified', 'string', 'string-fortified', 'base64', 'base64-fortified', 'glob', 'kfifo', 'string-helpers', 'seq-buf', 'sort', 'gcd', 'int-pow', 'int-sqrt', 'rational', 'list-sort', 'int-log', 'cmdline', 'polynomial', 'prime-numbers', 'linear-ranges', 'ratelimit', 'hexdump-builtin', 'hexdump-builtin-fortified', 'bitmap-builtin', 'bitmap-str-builtin', 'kstrtox-builtin', 'xarray-builtin', 'rbtree-builtin', 'xarray-multi-builtin', 'interval-tree-builtin', 'crc16', 'crc32', 'crc32-scalar', 'memcat-p-builtin', 'objagg-builtin', 'parman-builtin', 'cpumask-wide', 'prandom', 'checksum', 'kernel-entry', 'kernel-init-task', 'alloc-format', 'workqueue', 'workqueue-ww-mutex', 'curve25519')]
+    [ValidateSet('printf', 'sysctl', 'uuid', 'uuid-fortified', 'string', 'string-fortified', 'base64', 'base64-fortified', 'glob', 'kfifo', 'string-helpers', 'seq-buf', 'sort', 'gcd', 'int-pow', 'int-sqrt', 'rational', 'list-sort', 'int-log', 'cmdline', 'polynomial', 'prime-numbers', 'linear-ranges', 'ratelimit', 'hexdump-builtin', 'hexdump-builtin-fortified', 'bitmap-builtin', 'bitmap-str-builtin', 'kstrtox-builtin', 'xarray-builtin', 'rbtree-builtin', 'xarray-multi-builtin', 'interval-tree-builtin', 'crc16', 'crc32', 'crc32-scalar', 'memcat-p-builtin', 'objagg-builtin', 'parman-builtin', 'cpumask-wide', 'prandom', 'checksum', 'kernel-entry', 'kernel-init-task', 'alloc-format', 'workqueue', 'workqueue-ww-mutex', 'curve25519', 'perf-watermark')]
     [string] $Suite
 )
 Set-StrictMode -Version Latest
@@ -189,6 +189,12 @@ switch ($Suite) {
         $Symbols = @('start_kernel')
         $Kconfig = 'EXEC_KUNIT_TEST'; $Filter = 'exec'; $Expected = 1
         $Configuration = 'printf'
+    }
+    'perf-watermark' {
+        $Unit = 'kernel/events/core'; $Test = 'fs/exec'
+        $Symbols = @('__x64_sys_perf_event_open')
+        $Kconfig = 'EXEC_KUNIT_TEST'; $Filter = 'exec'; $Expected = 1
+        $Configuration = 'sysctl'
     }
     'sysctl' {
         $Unit = 'kernel/sysctl'; $Test = 'kernel/sysctl-test'
@@ -734,7 +740,7 @@ foreach ($Symbol in $Symbols) {
     }
     Invoke-Checked objdump @("--disassemble=$Symbol",$Stage) "$Evidence/$Symbol.rust.dis"
     Copy-Item $Stage "$Evidence/$Symbol.rust-objtool.o"
-    if ($Suite -in @('kernel-entry','workqueue','workqueue-ww-mutex','curve25519')) {
+    if ($Suite -in @('kernel-entry','workqueue','workqueue-ww-mutex','curve25519','perf-watermark')) {
         # Compare functions using section-relative offsets, even for
         # shared sections, and require that the Rust body differs from C.
         Invoke-Checked python3 @("$PSScriptRoot/verify-linked-elf-function.py",$Stage,
@@ -979,6 +985,12 @@ if ($Suite -eq 'cpumask-wide') {
     }
     'Original cpumask: 6 tests passed with 65 runtime mask bits (128 configured CPUs) on both images.' |
         Tee-Object -FilePath "$Evidence/cpumask-parity.log"
+}
+if ($Suite -eq 'perf-watermark') {
+    foreach ($Option in @('PERF_EVENTS','BLK_DEV_INITRD','BINFMT_ELF','BINFMT_SCRIPT')) {
+        Assert-Match "$Build/.config" "^CONFIG_${Option}=y$"
+    }
+    & "$PSScriptRoot/Run-OriginalPerfWatermark.ps1" -LinuxSource $Root -Evidence $Evidence
 }
 if ($Suite -eq 'sysctl') {
     Assert-Match "$Build/.config" '^CONFIG_TEST_SYSCTL=y$'

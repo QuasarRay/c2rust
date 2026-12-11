@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [printf, sysctl, uuid, uuid-fortified, string, string-fortified, base64, base64-fortified, glob, kfifo, string-helpers, seq-buf, sort, gcd, int-pow, int-sqrt, rational, list-sort, int-log, cmdline, polynomial, prime-numbers, linear-ranges, ratelimit, hexdump-builtin, hexdump-builtin-fortified, bitmap-builtin, bitmap-str-builtin, kstrtox-builtin, xarray-builtin, rbtree-builtin, xarray-multi-builtin, interval-tree-builtin, crc16, crc32, crc32-scalar, memcat-p-builtin, objagg-builtin, parman-builtin, cpumask-wide, prandom, checksum, kernel-entry, kernel-init-task, alloc-format, workqueue, workqueue-ww-mutex, curve25519]
+        suite: [printf, sysctl, uuid, uuid-fortified, string, string-fortified, base64, base64-fortified, glob, kfifo, string-helpers, seq-buf, sort, gcd, int-pow, int-sqrt, rational, list-sort, int-log, cmdline, polynomial, prime-numbers, linear-ranges, ratelimit, hexdump-builtin, hexdump-builtin-fortified, bitmap-builtin, bitmap-str-builtin, kstrtox-builtin, xarray-builtin, rbtree-builtin, xarray-multi-builtin, interval-tree-builtin, crc16, crc32, crc32-scalar, memcat-p-builtin, objagg-builtin, parman-builtin, cpumask-wide, prandom, checksum, kernel-entry, kernel-init-task, alloc-format, workqueue, workqueue-ww-mutex, curve25519, perf-watermark]
     env:
       PINNED_LINUX: 5c986616994475d0e5f56f22dfddd2fadcd2c07b
       RUSTUP_TOOLCHAIN: '1.100.1'
