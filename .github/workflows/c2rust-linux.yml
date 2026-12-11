@@ -117,6 +117,49 @@ jobs:
         env:
           SUITE: ${{ matrix.suite }}
         run: ./.github/c2rust-ci/Run-LinuxValidation.ps1 -Suite $env:SUITE
+      - name: Check AArch64 inline asm symbol relocations
+        if: matrix.suite == 'checksum'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:LC_ALL = 'C'
+          $Target = 'aarch64-unknown-none-softfloat'
+          rustup target add $Target --toolchain $env:RUSTUP_TOOLCHAIN
+          $Linux = $PWD.Path
+          $Translator = "$Linux/.c2rust-work/cargo/debug/c2rust-transpile"
+          $Clang = (Get-Command clang-19 -CommandType Application).Source
+          $Fixture = "$Linux/vendor/c2rust/tests/integration/aarch64-asm-goto-inline-symbol/branch_immediate.c"
+          $Work = "$Linux/.c2rust-work/checksum/arm64-asm-relocs"
+          $Evidence = "$Linux/.c2rust-work/checksum/evidence/arm64-asm-relocs"
+          New-Item -ItemType Directory -Force $Work,$Evidence | Out-Null
+          $Source = "$Work/branch_immediate.c"
+          Copy-Item -LiteralPath $Fixture -Destination $Source
+          $Flags = @('--target=aarch64-linux-gnu','-O2','-ffreestanding','-fno-stack-protector','-fno-pic')
+          $Native = "$Work/native.o"
+          $Generated = "$Work/generated"
+          $Translated = "$Work/generated.o"
+          & $Clang @Flags -c $Source -o $Native
+          $Commands = @(@{directory=$Work; file=$Source; arguments=@($Clang) + $Flags + @('-c',$Source)})
+          ConvertTo-Json -InputObject $Commands -Depth 4 | Set-Content -LiteralPath "$Work/compile_commands.json"
+          & $Translator --fail-on-error --emit-no-std --overwrite-existing -o $Generated "$Work/compile_commands.json" *> "$Evidence/translate.log"
+          $Rust = "$Generated/src/branch_immediate.rs"
+          $OriginalHash = (Get-FileHash -LiteralPath $Rust -Algorithm SHA256).Hash
+          $env:RUSTC_BOOTSTRAP = '1'
+          rustc --edition=2021 --target $Target --crate-type lib --emit=obj -Cpanic=abort -Copt-level=2 -Awarnings $Rust -o $Translated *> "$Evidence/rustc.log"
+          if ((Get-FileHash -LiteralPath $Rust -Algorithm SHA256).Hash -ne $OriginalHash) { throw 'Generated Rust changed' }
+          $OriginalHash | Set-Content -LiteralPath "$Evidence/generated.sha256"
+          foreach ($Object in @($Native,$Translated)) {
+              $Relocations = @(readelf -rW $Object)
+              $Relocations | Set-Content -LiteralPath "$Evidence/$([IO.Path]::GetFileNameWithoutExtension($Object)).log"
+              $Entries = @($Relocations | Where-Object { $_ -match '\sR_AARCH64_PREL64\s' })
+              if ($Entries.Count -ne 2 -or
+                  ($Entries -match '\sanchor\s+\+\s+7\s*$').Count -ne 1 -or
+                  ($Entries -match '\sother_anchor\s+\+\s+5\s*$').Count -ne 1) {
+                  throw "Unexpected AArch64 symbol relocations in $Object"
+              }
+          }
+          'Matched the two original fixture PREL64 symbol relocations and addends in native C and generated Rust objects.' |
+              Tee-Object -FilePath "$Evidence/result.log"
       - name: Upload original test and linker evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
