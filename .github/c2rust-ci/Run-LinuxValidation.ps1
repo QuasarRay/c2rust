@@ -651,7 +651,11 @@ Invoke-Checked $Rustc ($Common + @('--crate-name','c2rust_bitfields','--crate-ty
     "$Vendor/c2rust-bitfields/src/lib.rs",'-o',"$Support/libc2rust_bitfields.rlib")) "$Evidence/support-bitfields.log"
 Invoke-Checked $Rustc ($Common + @('--crate-name','c2rust_asm_casts','--crate-type=rlib',
     "$Vendor/c2rust-asm-casts/src/lib.rs",'-o',"$Support/libc2rust_asm_casts.rlib")) "$Evidence/support-asm.log"
-Invoke-Checked $Rustc ($Common + @('-L',"dependency=$Support",
+# rustc would otherwise infer the crate name from the generated filename.
+# kernel/events/core.c emits core.rs, which must not shadow the kernel's core rmeta.
+$TranslationCrate = @()
+if ($GeneratedBase -eq 'core') { $TranslationCrate = @('--crate-name','c2rust_kernel_events_core') }
+Invoke-Checked $Rustc ($Common + $TranslationCrate + @('-L',"dependency=$Support",
     '--extern',"c2rust_bitfields=$Support/libc2rust_bitfields.rlib",
     '--extern',"c2rust_asm_casts=$Support/libc2rust_asm_casts.rlib",
     '--crate-type','lib','--emit=obj',$Generated,'-o',"$Evidence/$Base.rust.o")) "$Evidence/rustc.log"
