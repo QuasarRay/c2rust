@@ -23,12 +23,14 @@ foreach ($File in @("$Original/watermark_signal.c","$Original/Makefile","$Origin
 Copy-Item -LiteralPath (Get-Command busybox -CommandType Application).Source -Destination "$Rootfs/busybox"
 # The guest's minimal init invokes the unchanged binary once and reports its
 # exit status over the serial console. It does not interpret or alter results.
+# The hosted guest halts if ACPI power-off is unavailable. Reboot so that
+# QEMU -no-reboot exits, as it does for the KUnit boots.
 @'
 #!/busybox sh
 /watermark_signal
 result=$?
 echo "PERF_WATERMARK_GUEST_EXIT=$result"
-/busybox poweroff -f
+/busybox reboot -f
 '@ | Set-Content -LiteralPath "$Rootfs/init"
 & chmod 755 "$Rootfs/init" "$Rootfs/busybox" "$Rootfs/watermark_signal"
 $Archive = "$Work/perf-initramfs.cpio"
