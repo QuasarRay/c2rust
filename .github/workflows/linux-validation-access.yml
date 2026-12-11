@@ -11,4 +11,4 @@ jobs:
         shell: pwsh
     steps:
       - name: Confirm workflow checkout branch
-        run: Write-Output $env:GITHUB_REF
+        run: Write-Output "Validation branch: $env:GITHUB_REF"
