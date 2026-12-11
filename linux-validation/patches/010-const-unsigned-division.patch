@@ -51,9 +51,9 @@ diff --git a/vendor/c2rust/tests/integration/x86-freestanding-static-integer-tab
 diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
 --- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
 +++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
-@@ -917,6 +917,13 @@
- - **Fix:** Inspect the copied nullable function-pointer value instead of borrowing the field. Evaluate the original expression once; preserve present/absent polarity.
- - **Regression:** Both truth tests and explicit null comparisons on a packed callback with positive/negative runtime cases are wired into the standard x86 compiler suite. The previous emitted Rust reports E0793; the repaired output matches native. All 116 standard x86 regressions passed with both repairs.
+@@ -922,6 +922,13 @@
+ - **Fix:** Extend the already scoped x86-64 Linux freestanding rule to signed integral operations. Preserve C-defined quotient, remainder, intermediate types, side effects, and const/hosted behavior. A zero divisor or an unrepresentable signed quotient traps without importing a Rust panic routine.
+ - **Regression:** Native-vs-generated signed division and remainder fixtures span signs, widths, compound assignments, volatile storage, and a counted operand. The baseline emits zero and overflow panic imports. The regression requires an in-object trap and no such imports, executes only C-defined inputs, and runs in the standard x86 compiler suite.
  
 +### C2R-LNX-102: Constant unsigned division fell back to a hosted constructor
 +- **Stage:** `translator/mod.rs::static_initializer_is_uncompilable_except` and its layout-aware integer-expression checker rejected unsigned division and remainder even when both operands are C integer constants.
