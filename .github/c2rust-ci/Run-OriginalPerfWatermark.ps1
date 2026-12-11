@@ -60,3 +60,56 @@ foreach ($Variant in @('native','mixed')) {
     "Original perf_events/watermark_signal passed on $Variant (1 case, no skips)." |
         Set-Content -LiteralPath "$Evidence/$Variant-perf-watermark.log"
 }
+
+# Use a separate guest boot and log for the original threaded SIGTRAP suite.
+# The same generated object and strict Objtool checks apply to both selftests.
+$SignalRootfs = "$Work/sigtrap-rootfs"
+New-Item -ItemType Directory -Force $SignalRootfs | Out-Null
+if (Test-Path -LiteralPath "$SignalRootfs/init") { throw 'Use an empty perf SIGTRAP selftest rootfs' }
+& make -C $Original "OUTPUT=$SignalRootfs" "KHDR_INCLUDES=-isystem $Work/uapi/include" 'LDFLAGS=-static -pthread' "$SignalRootfs/sigtrap_threads" *> "$Evidence/perf-sigtrap-threads-build.log"
+foreach ($File in @("$Original/sigtrap_threads.c","$Original/Makefile","$Original/../kselftest_harness.h","$SignalRootfs/sigtrap_threads")) {
+    "$((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash)  $File" | Add-Content -LiteralPath "$Evidence/original-perf-sigtrap-threads.sha256"
+}
+Copy-Item -LiteralPath "$Rootfs/busybox" -Destination "$SignalRootfs/busybox"
+@'
+#!/busybox sh
+/sigtrap_threads
+result=$?
+echo "PERF_SIGTRAP_THREADS_GUEST_EXIT=$result"
+/busybox reboot -f
+'@ | Set-Content -LiteralPath "$SignalRootfs/init"
+& chmod 755 "$SignalRootfs/init" "$SignalRootfs/busybox" "$SignalRootfs/sigtrap_threads"
+$SignalArchive = "$Work/perf-sigtrap-initramfs.cpio"
+Push-Location $SignalRootfs
+try {
+    @('init','busybox','sigtrap_threads') | & cpio --quiet -o -H newc -F $SignalArchive
+} finally { Pop-Location }
+
+$Cases = @('remain_disabled','enable_event','modify_and_enable_event','signal_stress','signal_stress_with_disable')
+$SignalFailures = @()
+foreach ($Variant in @('native','mixed')) {
+    $Guest = @('-machine','accel=tcg','-cpu','max','-nographic','-vga','none','-monitor','none',
+        '-nic','none','-m','2048','-smp','2','-kernel',"$Evidence/$Variant.bzImage",'-initrd',$SignalArchive,
+        '-no-reboot','-append','console=ttyS0 rdinit=/init kunit.enable=0 panic=1 nokaslr')
+    $Log = "$Evidence/$Variant-perf-sigtrap-threads.ktap"
+    try {
+        & timeout $Timeout $Qemu @QemuOptions @Guest *> $Log
+        $Results = @(Select-String -LiteralPath $Log -CaseSensitive -Pattern '^ok\s+([1-5])\s+sigtrap_threads\.([a-z_]+)\s*$')
+        $Numbers = @($Results | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+        $Names = @($Results | ForEach-Object { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique)
+        if ($Results.Count -ne $Cases.Count -or $Numbers.Count -ne $Cases.Count -or
+            ($Names -join ',') -cne (($Cases | Sort-Object) -join ',') -or
+            -not (Select-String -Quiet -LiteralPath $Log -Pattern '^PERF_SIGTRAP_THREADS_GUEST_EXIT=0\s*$') -or
+            -not (Select-String -Quiet -LiteralPath $Log -Pattern '^# Totals: pass:5 fail:0 xfail:0 xpass:0 skip:0 error:0\s*$') -or
+            (Select-String -Quiet -LiteralPath $Log -Pattern '^not ok\b|^ok\s+.*#\s*(?:SKIP|XFAIL|XPASS)\b|Kernel panic')) {
+            throw 'Did not receive five original passing cases without skips'
+        }
+        "Original perf_events/sigtrap_threads passed on $Variant (5 cases, no skips)." |
+            Set-Content -LiteralPath "$Evidence/$Variant-perf-sigtrap-threads.log"
+    } catch {
+        $SignalFailures += "${Variant}: $($_.Exception.Message); see $Log"
+    }
+}
+if ($SignalFailures.Count) {
+    throw "Original perf SIGTRAP selftest did not pass on all guests: $($SignalFailures -join '; ')"
+}
