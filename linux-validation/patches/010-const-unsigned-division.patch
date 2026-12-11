@@ -1,0 +1,67 @@
+diff --git a/vendor/c2rust/c2rust-transpile/src/translator/mod.rs b/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
+--- a/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/mod.rs
+@@ -1790,7 +1790,8 @@
+             ) => valid(lhs) && valid(rhs),
+             CExprKind::Binary(
+                 _,
+-                CBinOp::Multiply | CBinOp::ShiftLeft | CBinOp::ShiftRight,
++                CBinOp::Multiply | CBinOp::Divide | CBinOp::Modulus
++                | CBinOp::ShiftLeft | CBinOp::ShiftRight,
+                 lhs,
+                 rhs,
+                 _,
+@@ -1962,7 +1963,7 @@
+                         if k.is_pointer()
+                             || (k.is_unsigned_integral_type()
+                                 && !(self.tcfg.emit_no_std
+-                                    && matches!(op, Add | Subtract | Multiply)
++                                    && matches!(op, Add | Subtract | Multiply | Divide | Modulus)
+                                     && self.is_static_integer_expression_with_layout(expr_id, true)))
+                         {
+                             return true;
+diff --git a/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/goto_immediate.c b/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/goto_immediate.c
+--- a/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/goto_immediate.c
++++ b/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/goto_immediate.c
+@@ -18,3 +18,13 @@
+     return fields[0].width * 100 + ((bits >> fields[0].shift) & fields[0].mask)
+         * *fields[0].base + fields[0].name[0];
+ }
++
++/* Linux perf uses this shape to set its initial mmap lock limit. */
++enum { PAGE_SHIFT = 12 };
++#define PAGE_SIZE (1ul << PAGE_SHIFT)
++static int mmap_lock_kib = 512 + (PAGE_SIZE / 1024);
++static unsigned tail_bytes = (PAGE_SIZE + 17ul) % 1024;
++unsigned read_page_limits(void)
++{
++    return mmap_lock_kib + tail_bytes;
++}
+diff --git a/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/check.c b/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/check.c
+--- a/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/check.c
++++ b/vendor/c2rust/tests/integration/x86-freestanding-static-integer-table/check.c
+@@ -1,5 +1,6 @@
+ unsigned decode_field(unsigned long);
++unsigned read_page_limits(void);
+ int main(void)
+ {
+-    return decode_field(3ul << 62) != 352;
++    return decode_field(3ul << 62) != 352 || read_page_limits() != 533;
+ }
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -917,6 +917,13 @@
+ - **Fix:** Inspect the copied nullable function-pointer value instead of borrowing the field. Evaluate the original expression once; preserve present/absent polarity.
+ - **Regression:** Both truth tests and explicit null comparisons on a packed callback with positive/negative runtime cases are wired into the standard x86 compiler suite. The previous emitted Rust reports E0793; the repaired output matches native. All 116 standard x86 regressions passed with both repairs.
+ 
++### C2R-LNX-102: Constant unsigned division fell back to a hosted constructor
++- **Stage:** `translator/mod.rs::static_initializer_is_uncompilable_except` and its layout-aware integer-expression checker rejected unsigned division and remainder even when both operands are C integer constants.
++- **Production input:** Unchanged Linux `kernel/events/core.c` initializes `sysctl_perf_event_mlock` to `512 + (PAGE_SIZE / 1024)`. Its translated object emitted a hosted initialization routine, which the kernel cannot run.
++- **Fix:** Admit division and remainder within the existing freestanding, integer-only, layout-aware whitelist, using the existing Rust const operations. The rule does not admit runtime reads, function calls, or pointer arithmetic.
++- **Regression:** The existing `static_integer_tables_do_not_require_hosted_constructors` Cargo test includes the perf initializer shape and a remainder. Its native-vs-translated oracle checks the values and rejects a hosted constructor. The same fixture is runnable through its standalone runner.
++- **Still open:** The same Linux translation unit also initializes `perf_sched_work` with an integer-derived void-pointer sentinel. This patch does not change pointer lowering or claim the full object passed the hosted no-constructor gate.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
