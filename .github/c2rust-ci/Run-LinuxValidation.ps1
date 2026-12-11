@@ -46,6 +46,51 @@ function Assert-Match([string] $File, [string] $Pattern) {
     }
 }
 
+function Assert-Curve25519Trace([string] $Trace) {
+    $Decoded = [IO.Path]::ChangeExtension($Trace, 'decoded.log')
+    $Instruction = '^\s*(?:0x)?[0-9a-f]+:\s*(?:(?:[0-9a-f]{2})\s+)*'
+    # Some QEMU builds omit an embedded disassembler. Their trace records the
+    # guest instruction bytes instead, wrapped across OBJD-T lines. Decode
+    # each translation block independently, never across block boundaries.
+    $InputLog = $Trace
+    if (Select-String -Quiet -LiteralPath $Trace -Pattern '^\s*OBJD-T:') {
+        $Binary = [IO.Path]::GetTempFileName()
+        $Blocks = 0
+        $Bytes = [Text.StringBuilder]::new()
+        $Address = $null
+        try {
+            Set-Content -LiteralPath $Decoded -Value 'QEMU guest translation blocks decoded as x86-64'
+            foreach ($Line in @((Get-Content -LiteralPath $Trace)) + '----------------') {
+                if ($Line -match '^\s*-{8,}\s*$') {
+                    if ($Bytes.Length -gt 0) {
+                        [IO.File]::WriteAllBytes($Binary, [Convert]::FromHexString($Bytes.ToString()))
+                        "QEMU block 0x${Address}:" | Add-Content -LiteralPath $Decoded
+                        Invoke-Checked objdump @('-D','-z','--no-show-raw-insn','-b','binary','-m','i386:x86-64',"--adjust-vma=0x$Address",$Binary) |
+                            Add-Content -LiteralPath $Decoded
+                        $Blocks += 1
+                        [void] $Bytes.Clear()
+                    }
+                    $Address = $null
+                } elseif ($Line -match '^\s*0x([0-9a-f]+):\s*$') {
+                    if ($null -ne $Address) { throw "Multiple raw addresses in one QEMU block: $Trace" }
+                    $Address = $Matches[1]
+                } elseif ($Line -match '^\s*OBJD-T:\s*((?:[0-9a-f]{2})+)\s*$') {
+                    if ($null -eq $Address) { throw "QEMU trace bytes lack a block address: $Trace" }
+                    [void] $Bytes.Append($Matches[1])
+                } elseif ($Line -match '^\s*OBJD-T:') {
+                    throw "Malformed QEMU trace bytes: $Trace"
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $Binary -Force
+        }
+        if ($Blocks -eq 0) { throw "No QEMU translation blocks decoded: $Trace" }
+        $InputLog = $Decoded
+    }
+    Assert-Match $InputLog ($Instruction + 'mulxq?\s')
+    Assert-Match $InputLog ($Instruction + '(?:adcx|adox)q?\s')
+}
+
 $Root = (Resolve-Path (Value-OrDefault 'KERNEL_SOURCE' "$PSScriptRoot/../..")).Path
 $Vendor = (Resolve-Path (Value-OrDefault 'C2RUST_VENDOR' "$Root/vendor/c2rust")).Path
 $Pin = '5c986616994475d0e5f56f22dfddd2fadcd2c07b'
@@ -769,8 +814,7 @@ function Boot-KUnit([string] $Variant, [string] $Suffix, [string] $Pattern, [int
 foreach ($Variant in @('native','mixed')) { Boot-KUnit $Variant '' $Filter }
 if ($Suite -eq 'curve25519') {
     foreach ($Variant in @('native','mixed')) {
-        Assert-Match "$Evidence/$Variant-curve25519-isa.log" '\bmulxq?\b'
-        Assert-Match "$Evidence/$Variant-curve25519-isa.log" '\b(?:adcx|adox)q?\b'
+        Assert-Curve25519Trace "$Evidence/$Variant-curve25519-isa.log"
     }
 }
 Invoke-Checked python3 @("$PSScriptRoot/compare-original-ktap.py","$Evidence/native.ktap","$Evidence/mixed.ktap") |
