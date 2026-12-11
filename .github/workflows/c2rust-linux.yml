@@ -58,6 +58,8 @@ jobs:
           New-Item -ItemType Directory -Force ./linux/.github | Out-Null
           Copy-Item -LiteralPath ./.github/c2rust-ci -Destination ./linux/.github/c2rust-ci -Recurse
       - name: Install build and guest dependencies
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           # Every requested dependency comes from Ubuntu; do not make test
@@ -74,6 +76,9 @@ jobs:
             'python3','qemu-system-x86','seabios','xz-utils',
             'busybox-static','cpio','perl','gawk','diffutils','libc-bin','coreutils'
           )
+          if ($env:SUITE -eq 'checksum') {
+            $packages += @('lld-19','qemu-system-arm')
+          }
           sudo apt-get @UbuntuApt install -y --no-install-recommends @packages
       - name: Resolve original Linux pin
         run: |
@@ -117,7 +122,7 @@ jobs:
         env:
           SUITE: ${{ matrix.suite }}
         run: ./.github/c2rust-ci/Run-LinuxValidation.ps1 -Suite $env:SUITE
-      - name: Check AArch64 inline asm symbol relocations
+      - name: Check AArch64 inline asm relocations and fixture runtime
         if: matrix.suite == 'checksum'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -160,6 +165,29 @@ jobs:
           }
           'Matched the two original fixture PREL64 symbol relocations and addends in native C and generated Rust objects.' |
               Tee-Object -FilePath "$Evidence/result.log"
+          # Link and run both objects with the fixture's original start code.
+          $FixtureDir = [IO.Path]::GetDirectoryName($Fixture)
+          $Start = "$Work/start.o"
+          $Boot = "$Work/boot.o"
+          & $Clang @Flags -c "$FixtureDir/start.c" -o $Start
+          & $Clang @Flags -c "$FixtureDir/../aarch64-asm-goto-immediate/start.S" -o $Boot
+          $Linker = (Get-Command ld.lld-19 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          $Qemu = (Get-Command qemu-system-aarch64 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          $RuntimeFailures = @()
+          foreach ($Object in @($Native,$Translated)) {
+              $Name = [IO.Path]::GetFileNameWithoutExtension($Object)
+              $Image = "$Work/$Name.elf"
+              try {
+                  & $Linker -static -Ttext=0x40080000 -e _start -o $Image $Boot $Start $Object *> "$Evidence/$Name-link.log"
+                  & timeout 15 $Qemu -nodefaults -M virt -cpu max -nographic -monitor none -serial none -semihosting -kernel $Image *> "$Evidence/$Name-qemu.log"
+                  "Original AArch64 fixture returned 0 for $Name." | Add-Content -LiteralPath "$Evidence/runtime.log"
+              } catch {
+                  $RuntimeFailures += "${Name}: $($_.Exception.Message)"
+              }
+          }
+          if ($RuntimeFailures.Count) {
+              throw "Original AArch64 fixture did not pass for both objects: $($RuntimeFailures -join '; ')"
+          }
       - name: Upload original test and linker evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
