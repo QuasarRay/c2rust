@@ -1,0 +1,58 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -954,6 +954,54 @@
+     compare_hosted_asm_program("asm_flag_output");
+ }
+ 
++const HOSTED_STACK_CALL_FLAGS: &[&str] = &["-O2", "-mno-red-zone", "-fno-omit-frame-pointer"];
++
++#[test]
++fn x86_hosted_asm_call_preserves_the_fixed_stack_register() {
++    let fixture = Fixture::new("stack-call-x86_64-linux");
++    let source = fixture.copy_source("stack-call-probe.c");
++    fixture.checked(
++        fixture.command(&fixture.clang)
++            .args(HOSTED_STACK_CALL_FLAGS)
++            .arg(&source)
++            .args(["-o", "native"]),
++    );
++    fixture.run("native");
++
++    let output = fixture.translate_mode(&source, HOSTED_STACK_CALL_FLAGS, &[], "generated", false);
++    assert!(output.status.success(), "{}", Fixture::details(&output));
++    let generated = fixture.work.path().join("generated/src/stack_call_probe.rs");
++    let emitted = fs::read_to_string(&generated).expect("read unchanged generated Rust");
++    assert!(Regex::new(r"\basm!\s*\(").unwrap().is_match(&emitted), "{emitted}");
++    let invented = Regex::new(r"\bstatic\s+(?:mut\s+)?stack_pointer|inlateout\(reg\)\s+stack_pointer")
++        .unwrap();
++    assert!(!invented.is_match(&emitted), "invented storage for rsp: {emitted}");
++    fixture.checked(
++        fixture.command(&fixture.rustc)
++            .env("RUSTC_BOOTSTRAP", "1")
++            .args([
++                "--edition=2021", "--crate-name", "stack_call_probe", "-Awarnings", "-Copt-level=2",
++                "-Cno-redzone=yes", "-Cforce-frame-pointers=yes",
++            ])
++            .arg(&generated)
++            .args(["-o", "translated"]),
++    );
++    fixture.run("translated");
++}
++
++#[test]
++fn x86_hosted_asm_rejects_an_explicit_stack_register_write() {
++    let fixture = Fixture::new("stack-call-x86_64-linux");
++    let source = fixture.copy_source("stack-call-invalid.c");
++    let output = fixture.translate_mode(&source, HOSTED_STACK_CALL_FLAGS, &[], "rejected", false);
++    let diagnostic = Fixture::details(&output);
++    assert!(
++        !output.status.success()
++            && diagnostic.contains("only a value read of the x86-64 Linux stack register is supported"),
++        "expected the explicit stack-register write to block translation: {diagnostic}",
++    );
++}
++
+ #[test]
+ fn empty_x86_input_barrier_preserves_operand_evaluation() {
+     Fixture::new("x86-freestanding-asm-input-barrier").compare("barrier.c", KERNEL, &[]);
