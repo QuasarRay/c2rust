@@ -122,7 +122,7 @@ jobs:
         env:
           SUITE: ${{ matrix.suite }}
         run: ./.github/c2rust-ci/Run-LinuxValidation.ps1 -Suite $env:SUITE
-      - name: Check AArch64 inline asm fixtures
+      - name: Check AArch64 inline asm and constant-expression fixtures
         if: matrix.suite == 'checksum'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -134,7 +134,7 @@ jobs:
           $Translator = "$Linux/.c2rust-work/cargo/debug/c2rust-transpile"
           $Clang = (Get-Command clang-19 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
           function Invoke-Arm64Fixture {
-              param([string] $FixtureName, [string] $EvidenceName, [ValidateSet('symbol','immediate','symbol-direct','immediate-direct')][string] $Check)
+              param([string] $FixtureName, [string] $EvidenceName, [ValidateSet('symbol','immediate','symbol-direct','immediate-direct','constant-expression')][string] $Check)
               $Fixture = "$Linux/vendor/c2rust/tests/integration/$FixtureName/branch_immediate.c"
               $Work = "$Linux/.c2rust-work/checksum/$EvidenceName"
               $Evidence = "$Linux/.c2rust-work/checksum/evidence/$EvidenceName"
@@ -169,7 +169,7 @@ jobs:
                   }
                   'Matched the two original fixture PREL64 symbol relocations and addends in native C and generated Rust objects.' |
                       Tee-Object -FilePath "$Evidence/result.log"
-              } else {
+              } elseif ($Check -in @('immediate','immediate-direct')) {
                   $TagPattern = if ($Check -eq 'immediate-direct') { '\b1100fdff\b' } else { '(1100fdff.*2a00f9ff|2a00f9ff.*1100fdff)' }
                   foreach ($Object in @($Native,$Translated)) {
                       $Tags = @(readelf -x __example_tags $Object)
@@ -209,6 +209,8 @@ jobs:
           Invoke-Arm64Fixture 'aarch64-asm-goto-inline-immediate' 'arm64-asm-immediates' 'immediate'
           Invoke-Arm64Fixture 'aarch64-asm-goto-symbol' 'arm64-asm-direct-relocs' 'symbol-direct'
           Invoke-Arm64Fixture 'aarch64-asm-goto-immediate' 'arm64-asm-direct-immediates' 'immediate-direct'
+          # The original link rejects an unresolved not_proven_constant; the original driver checks both branches.
+          Invoke-Arm64Fixture 'aarch64-constant-p-inline' 'arm64-constant-p-inline' 'constant-expression'
       - name: Upload original test and linker evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
