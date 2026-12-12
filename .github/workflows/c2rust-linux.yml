@@ -341,6 +341,30 @@ jobs:
           if (-not (Select-String -Quiet -Pattern 'test result: ok\. 1 passed; 0 failed' -LiteralPath $CargoLog)) {
               throw 'The exact linker-extern Cargo regression did not execute and pass'
           }
+      - name: Capture the unchanged Linux clear_pages assembly
+        if: ${{ !cancelled() && matrix.suite == 'checksum' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $Root = $PWD.Path
+          $Build = "$Root/.c2rust-work/checksum/kbuild"
+          $Evidence = "$Root/.c2rust-work/checksum/evidence/baseline-probes"
+          $Scratch = "$env:RUNNER_TEMP/c2rust-clear-page-original"
+          New-Item -ItemType Directory -Force $Evidence,$Scratch | Out-Null
+          python3 scripts/clang-tools/gen_compile_commands.py -d $Build -o "$Scratch/compile-all.json" $Build
+          $PSNativeCommandUseErrorActionPreference = $false
+          try {
+              python3 "$Root/../linux-validation/Capture-ClearPage.py" "$Scratch/compile-all.json" $Root $Evidence *> "$Evidence/clear-page-original-capture.log"
+              $Code = $LASTEXITCODE
+          } finally {
+              $PSNativeCommandUseErrorActionPreference = $true
+          }
+          if ($Code -ne 0) {
+              "Native evidence capture exited $Code; no C2Rust result inferred." |
+                  Add-Content -LiteralPath "$Evidence/clear-page-original-capture.log"
+              Write-Warning 'Original clear_pages diagnostics unavailable; see archived logs.'
+              $global:LASTEXITCODE = 0
+          }
       - name: Upload focused compiler diagnostics before breadth
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
