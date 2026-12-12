@@ -471,6 +471,14 @@ if ($RequireFortify) {
     if ($Config -notmatch '(?m)^CONFIG_NR_CPUS=4$') { throw 'Expected a four-CPU base configuration' }
     $Config -replace '(?m)^CONFIG_NR_CPUS=4$', 'CONFIG_NR_CPUS=128' |
         Set-Content -NoNewline -LiteralPath "$Build/.config"
+} elseif ($Suite -eq 'checksum') {
+    # Kbuild runs its original x86 decoder posttest on each linked vmlinux.
+    $Config = Get-Content -Raw -LiteralPath "$PSScriptRoot/configs/$Configuration.config"
+    if ($Config -notmatch '(?m)^# CONFIG_X86_DECODER_SELFTEST is not set$') {
+        throw 'Expected an explicit disabled CONFIG_X86_DECODER_SELFTEST in the checksum base config'
+    }
+    $Config -replace '(?m)^# CONFIG_X86_DECODER_SELFTEST is not set$', 'CONFIG_X86_DECODER_SELFTEST=y' |
+        Set-Content -NoNewline -LiteralPath "$Build/.config"
 } elseif ($Suite -eq 'perf-watermark') {
     # The original SIGTRAP selftest uses pthread barriers and joins in the guest.
     $Config = Get-Content -Raw -LiteralPath "$PSScriptRoot/configs/$Configuration.config"
@@ -530,7 +538,7 @@ if ($RequireFortify) {
 # Copy-Item can preserve an older profile timestamp. Force Kconfig to
 # regenerate the values used by the build when switching cached profiles.
 [IO.File]::SetLastWriteTimeUtc("$Build/.config", [DateTime]::UtcNow)
-if ($WarnOracle -or $Suite -in @('xarray-multi-builtin','objagg-builtin','parman-builtin','cpumask-wide','workqueue-ww-mutex','curve25519','perf-watermark')) {
+if ($WarnOracle -or $Suite -in @('xarray-multi-builtin','objagg-builtin','parman-builtin','cpumask-wide','workqueue-ww-mutex','curve25519','perf-watermark','checksum')) {
     # Apply defaults for options revealed by the copied Kconfig options without a prompt.
     $Olddefconfig = $Make[0..($Make.Count - 2)] + @('olddefconfig')
     Invoke-Checked make $Olddefconfig "$Evidence/olddefconfig.log"
@@ -539,6 +547,15 @@ Invalidate-KernelLink
 Invoke-Checked make $Make "$Evidence/kbuild-native.log"
 Assert-Match "$Evidence/kbuild-native.log" 'LD\s+vmlinux[.]o$'
 Assert-CompiledConfig
+function Assert-X86DecoderPosttest([string] $Log) {
+    # The stock decoder comparison can print failures and still return zero.
+    Assert-Match $Log 'insn_decoder_test: success: Decoded and checked [1-9][0-9]* instructions'
+    Assert-Match $Log 'insn_sanity: success: Decoded and checked 1000000 random instructions with 0 errors'
+}
+if ($Suite -eq 'checksum') {
+    Assert-Match "$Build/include/config/auto.conf" '^CONFIG_X86_DECODER_SELFTEST=y$'
+    Assert-X86DecoderPosttest "$Evidence/kbuild-native.log"
+}
 Copy-Item "$Build/.config" "$Evidence/effective.config"
 Copy-Item "$Build/include/config/auto.conf" "$Evidence/kbuild-compiled.config"
 foreach ($Option in @('RUST','KUNIT',$Kconfig)) { Assert-Match "$Build/.config" "^CONFIG_${Option}=y$" }
@@ -729,6 +746,7 @@ try {
     Invalidate-KernelLink
     Invoke-Checked make $Make "$Evidence/kbuild-mixed.log"
     Assert-Match "$Evidence/kbuild-mixed.log" 'LD\s+vmlinux[.]o$'
+    if ($Suite -eq 'checksum') { Assert-X86DecoderPosttest "$Evidence/kbuild-mixed.log" }
     Assert-Same $Stage "$Build/$Unit.o"
     Assert-Same "$Evidence/test.native.o" "$Build/$Test.o"
     if ($AdditionalTest) { Assert-Same "$Evidence/test-scanf.native.o" "$Build/$AdditionalTest.o" }
