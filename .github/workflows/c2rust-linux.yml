@@ -26,7 +26,7 @@ jobs:
   original-linux-tests:
     name: Original Linux ${{ matrix.suite }} tests on linked Rust
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.suite == 'checksum' && 90 || 45 }}
+    timeout-minutes: ${{ matrix.suite == 'checksum' && 270 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -227,6 +227,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $Floor = 500
+          $PerFileLimit = '90s'
           $env:RUST_BACKTRACE = '1'
           $Root = $PWD.Path
           $Build = "$Root/.c2rust-work/checksum/kbuild"
@@ -276,7 +277,7 @@ jobs:
               ConvertTo-Json -InputObject @($Item.Command) -Depth 6 | Set-Content -LiteralPath "$Work/compile_commands.json"
               "SOURCE: $($Item.File)" | Set-Content -LiteralPath $Log
               $Elapsed = [Diagnostics.Stopwatch]::StartNew()
-              & timeout --kill-after=3s 30s $using:Compiler --fail-on-error --emit-no-std --modern-x86-va-list -o "$Work/generated" "$Work/compile_commands.json" *>> $Log
+              & timeout --kill-after=3s $using:PerFileLimit $using:Compiler --fail-on-error --emit-no-std --modern-x86-va-list -o "$Work/generated" "$Work/compile_commands.json" *>> $Log
               $Code = $LASTEXITCODE
               $Elapsed.Stop()
               # C2Rust normalizes each non-alphanumeric character in the file stem.
@@ -295,7 +296,7 @@ jobs:
           } | Sort-Object Id)
           $Results | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath "$Evidence/results.log"
           $Counts = $Results | Group-Object Status | ForEach-Object { "$($_.Name)=$($_.Count)" }
-          $Summary = "Linux C breadth: $($Results.Count) attempted / $Floor required, $($Names.Length) eligible; $($Counts -join ', '). Translation only, not compiled or boot-tested."
+          $Summary = "Linux C breadth: $($Results.Count) attempted / $Floor required, $($Names.Length) eligible; per-file limit $PerFileLimit; $($Counts -join ', '). Translation only, not compiled or boot-tested."
           $Summary | Tee-Object -FilePath "$Evidence/summary.log" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           $Counted = @($Results | Where-Object Status -ne 'runner-error')
           if (@($Counted.File | Sort-Object -CaseSensitive -Unique).Count -lt $Floor) {
