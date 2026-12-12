@@ -1,0 +1,151 @@
+diff --git a/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp b/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
+index b42baaf..1a13f3d 100755
+--- a/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
++++ b/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
+@@ -1110,7 +1110,14 @@ class TranslateASTVisitor final
+         encode_entry(S, TagAttributedStmt, childIds,
+                      [S](CborEncoder *array){
+                          for (auto s: S->getAttrs()) {
+-                             cbor_encode_text_stringz(array, s->getSpelling());
++                             auto *hint = dyn_cast<LoopHintAttr>(s);
++                             // "loop" also names hints other than full unroll.
++                             // Export the exact optimization-only hint we can lower.
++                             const bool full_unroll = hint &&
++                                 hint->getOption() == LoopHintAttr::Unroll &&
++                                 hint->getState() == LoopHintAttr::Full;
++                             cbor_encode_text_stringz(
++                                 array, full_unroll ? "c2rust-unroll-full-hint" : s->getSpelling());
+                          }
+         });
+         return true;
+diff --git a/vendor/c2rust/c2rust-transpile/src/c_ast/conversion.rs b/vendor/c2rust/c2rust-transpile/src/c_ast/conversion.rs
+index a8e28ce..97aaca5 100755
+--- a/vendor/c2rust/c2rust-transpile/src/c_ast/conversion.rs
++++ b/vendor/c2rust/c2rust-transpile/src/c_ast/conversion.rs
+@@ -1095,6 +1095,9 @@ impl ConversionContext {
+                         Some("fallthrough") | Some("__fallthrough__") => {
+                             attributes.push(Attribute::Fallthrough)
+                         }
++                        Some("c2rust-unroll-full-hint") if node.extras.len() == 1 => {
++                            attributes.push(Attribute::UnrollFullHint)
++                        }
+                         Some(str) => panic!("Unknown statement attribute: {}", str),
+                         None => panic!("Invalid statement attribute"),
+                     };
+diff --git a/vendor/c2rust/c2rust-transpile/src/c_ast/mod.rs b/vendor/c2rust/c2rust-transpile/src/c_ast/mod.rs
+index 14aaca5..c0a6ea6 100755
+--- a/vendor/c2rust/c2rust-transpile/src/c_ast/mod.rs
++++ b/vendor/c2rust/c2rust-transpile/src/c_ast/mod.rs
+@@ -2631,6 +2631,8 @@ pub enum Attribute {
+     Visibility(String),
+     /// __attribute__((fallthrough, __fallthrough__))
+     Fallthrough,
++    /// Clang full-unroll optimization hint, not a C execution effect.
++    UnrollFullHint,
+ }
+ 
+ impl CTypeKind {
+diff --git a/vendor/c2rust/c2rust-transpile/src/cfg/mod.rs b/vendor/c2rust/c2rust-transpile/src/cfg/mod.rs
+index 0a64d27..8bf2e5a 100755
+--- a/vendor/c2rust/c2rust-transpile/src/cfg/mod.rs
++++ b/vendor/c2rust/c2rust-transpile/src/cfg/mod.rs
+@@ -1446,6 +1446,23 @@ impl CfgBuilder {
+         // in which case we must cast.
+         ret_ty: Option<CQualTypeId>,
+     ) -> TranslationResult<Option<Label>> {
++        // The unroll hint does not introduce a C scope or a control-flow
++        // edge. Lower the underlying loop using the existing entry label.
++        let stmt_id = match &translator.ast_context[stmt_id].kind {
++            CStmtKind::Attributed { attributes, substatement }
++                if attributes.as_slice() == [Attribute::UnrollFullHint] =>
++            {
++                if !matches!(
++                    translator.ast_context[*substatement].kind,
++                    CStmtKind::ForLoop { .. } | CStmtKind::While { .. } | CStmtKind::DoWhile { .. }
++                ) {
++                    return Err(format_err!("Clang full-unroll hint is not attached to a loop").into());
++                }
++                *substatement
++            }
++            _ => stmt_id,
++        };
++
+         // Add to the per_stmt_stack
+         let live_in: IndexSet<CDeclId> = self.currently_live.last().unwrap().clone();
+         self.per_stmt_stack
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+index a49bf7d..ddb9d60 100755
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -1608,3 +1608,28 @@ fn x86_unassigned_bare_register_operand_fails_closed() {
+             "allocator-selected register must not be put into a literal symbol: {}",
+             Fixture::details(&output));
+ }
++
++#[test]
++fn x86_clang_unroll_full_preserves_loop_execution() {
++    let fixture = Fixture::new("x86-loop-hint");
++    let source = fixture.copy_source("loop_hint.c");
++    fixture.checked(
++        fixture.command(&fixture.clang)
++            .args(OPTIMIZED)
++            .arg(&source)
++            .args(["-o", "native"]),
++    );
++    fixture.run("native");
++
++    let output = fixture.translate_mode(&source, OPTIMIZED, &[], "generated", false);
++    assert!(output.status.success(), "{}", Fixture::details(&output));
++    let generated = fixture.work.path().join("generated/src/loop_hint.rs");
++    fixture.checked(
++        fixture.command(&fixture.rustc)
++            .env("RUSTC_BOOTSTRAP", "1")
++            .args(["--edition=2021", "-Awarnings", "-Copt-level=2"])
++            .arg(&generated)
++            .args(["-o", "translated"]),
++    );
++    fixture.run("translated");
++}
+diff --git a/vendor/c2rust/tests/integration/x86-loop-hint/loop_hint.c b/vendor/c2rust/tests/integration/x86-loop-hint/loop_hint.c
+new file mode 100644
+index 0000000..7f6f881
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-loop-hint/loop_hint.c
+@@ -0,0 +1,37 @@
++unsigned sum_four(const unsigned *input)
++{
++    unsigned total = 0;
++#pragma clang loop unroll(full)
++    for (unsigned i = 0; i < 4; ++i)
++        total += input[i];
++    return total;
++}
++
++static unsigned until_zero_ignoring_odds(const unsigned *input)
++{
++    unsigned total = 0;
++#pragma clang loop unroll(full)
++    for (unsigned i = 0; i < 4; ++i) {
++        const unsigned value = input[i];
++        if (value == 0)
++            break;
++        if (value & 1)
++            continue;
++        total += value;
++    }
++    return total;
++}
++
++int main(void)
++{
++    const unsigned values[4] = { 2, 4, 8, 16 };
++    const unsigned wrapping[4] = { ~0U, 1, 2, 3 };
++    const unsigned branchy[4] = { 2, 3, 0, 16 };
++    if (sum_four(values) != 30)
++        return 1;
++    if (sum_four(wrapping) != 5)
++        return 2;
++    if (until_zero_ignoring_odds(branchy) != 2)
++        return 3;
++    return 0;
++}

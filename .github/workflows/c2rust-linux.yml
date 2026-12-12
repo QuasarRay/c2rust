@@ -221,7 +221,7 @@ jobs:
           Invoke-Arm64Fixture 'aarch64-asm-goto-immediate' 'arm64-asm-direct-immediates' 'immediate-direct'
           # The original link rejects an unresolved not_proven_constant; the original driver checks both branches.
           Invoke-Arm64Fixture 'aarch64-constant-p-inline' 'arm64-constant-p-inline' 'constant-expression'
-      - name: Reproduce two observed C2Rust diagnostics on focused fixtures
+      - name: Verify the C2Rust loop regression and baseline x86 assembly diagnostic
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -234,16 +234,6 @@ jobs:
           $env:CLANG_PATH = $Clang
           $env:RUST_BACKTRACE = '1'
           New-Item -ItemType Directory -Force $Work,$Evidence | Out-Null
-          $Loop = @'
-          unsigned sum_four(const unsigned *input)
-          {
-              unsigned total = 0;
-          #pragma clang loop unroll(full)
-              for (unsigned i = 0; i < 4; ++i)
-                  total += input[i];
-              return total;
-          }
-          '@
           $Clear = @'
           /*
            * Benign reduction of the three x86 clearing instruction sequences.
@@ -279,7 +269,6 @@ jobs:
           }
           '@
           $Fixtures = @(
-              @{ Name = 'loop-hint'; Source = $Loop; Exit = 101; Expected = 'Unknown statement attribute: loop' }
               @{ Name = 'clear-page-alternative'; Source = $Clear; Exit = 1; Expected = 'only a value read of the x86-64 Linux stack register is supported' }
           )
           foreach ($Fixture in $Fixtures) {
@@ -289,12 +278,6 @@ jobs:
               $Fixture.Source | Set-Content -LiteralPath $InputFile
               $Flags = @('-std=gnu11','-O2','-ffreestanding','-mno-red-zone','-fno-omit-frame-pointer')
               & $Clang @Flags -c $InputFile -o "$FixtureWork/native.o" *> "$Evidence/$($Fixture.Name)-native.log"
-              if ($Fixture.Name -eq 'loop-hint') {
-                  & $Clang @Flags -Xclang -ast-dump -fsyntax-only $InputFile *> "$Evidence/loop-hint-ast.log"
-                  if (-not (Select-String -Quiet -SimpleMatch 'LoopHintAttr' -LiteralPath "$Evidence/loop-hint-ast.log")) {
-                      throw 'Clang did not produce the expected loop hint attribute'
-                  }
-              }
               $Entry = @{ file = $InputFile; directory = $FixtureWork; arguments = @($Clang) + $Flags + @('-c',$InputFile) }
               ConvertTo-Json -InputObject @($Entry) -Depth 4 | Set-Content -LiteralPath "$FixtureWork/compile_commands.json"
               $Log = "$Evidence/$($Fixture.Name)-c2rust.log"
@@ -310,6 +293,24 @@ jobs:
               }
               "$($Fixture.Name): native compile passed; C2Rust reproduced the intended pre-fix diagnostic (exit $ExitCode)." |
                   Tee-Object -FilePath "$Evidence/result.log" -Append
+          }
+
+          # Expected nonzero from the red probe must not become the workflow exit.
+          $global:LASTEXITCODE = 0
+          $env:CARGO_TARGET_DIR = "$Root/.c2rust-work/cargo"
+          $env:C2RUST_TEST_CLANG = $Clang
+          $env:LLVM_CONFIG_PATH = (Get-Command llvm-config-19).Source
+          $env:LIBCLANG_PATH = '/usr/lib/llvm-19/lib'
+          $env:CMAKE_LLVM_DIR = & $env:LLVM_CONFIG_PATH --cmakedir
+          $env:CMAKE_CLANG_DIR = '/usr/lib/llvm-19/lib/cmake/clang'
+          $CargoLog = "$Evidence/loop-hint-cargo-test.log"
+          try {
+              cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --test freestanding_x86_regressions x86_clang_unroll_full_preserves_loop_execution -- --exact *> $CargoLog
+          } finally {
+              if (Test-Path -LiteralPath $CargoLog) { Get-Content -LiteralPath $CargoLog -Tail 30 }
+          }
+          if (-not (Select-String -Quiet -Pattern 'test result: ok\. 1 passed; 0 failed' -LiteralPath $CargoLog)) {
+              throw 'The exact full-unroll Cargo regression did not execute and pass'
           }
       - name: Attempt 500 distinct original Linux C translations
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
