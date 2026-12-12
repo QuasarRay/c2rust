@@ -471,14 +471,6 @@ if ($RequireFortify) {
     if ($Config -notmatch '(?m)^CONFIG_NR_CPUS=4$') { throw 'Expected a four-CPU base configuration' }
     $Config -replace '(?m)^CONFIG_NR_CPUS=4$', 'CONFIG_NR_CPUS=128' |
         Set-Content -NoNewline -LiteralPath "$Build/.config"
-} elseif ($Suite -eq 'checksum') {
-    # Kbuild runs its original x86 decoder posttest on each linked vmlinux.
-    $Config = Get-Content -Raw -LiteralPath "$PSScriptRoot/configs/$Configuration.config"
-    if ($Config -notmatch '(?m)^# CONFIG_X86_DECODER_SELFTEST is not set$') {
-        throw 'Expected an explicit disabled CONFIG_X86_DECODER_SELFTEST in the checksum base config'
-    }
-    $Config -replace '(?m)^# CONFIG_X86_DECODER_SELFTEST is not set$', 'CONFIG_X86_DECODER_SELFTEST=y' |
-        Set-Content -NoNewline -LiteralPath "$Build/.config"
 } elseif ($Suite -eq 'perf-watermark') {
     # The original SIGTRAP selftest uses pthread barriers and joins in the guest.
     $Config = Get-Content -Raw -LiteralPath "$PSScriptRoot/configs/$Configuration.config"
@@ -535,6 +527,16 @@ if ($RequireFortify) {
 } else {
     Copy-Item -LiteralPath "$PSScriptRoot/configs/$Configuration.config" -Destination "$Build/.config" -Force
 }
+$RequireX86Decoder = $Suite -in @('checksum','perf-watermark')
+if ($RequireX86Decoder) {
+    # Kbuild's original posttest checks each linked vmlinux independently.
+    $Config = Get-Content -Raw -LiteralPath "$Build/.config"
+    if ($Config -notmatch '(?m)^# CONFIG_X86_DECODER_SELFTEST is not set$') {
+        throw 'Expected an explicit disabled CONFIG_X86_DECODER_SELFTEST in the base config'
+    }
+    $Config -replace '(?m)^# CONFIG_X86_DECODER_SELFTEST is not set$', 'CONFIG_X86_DECODER_SELFTEST=y' |
+        Set-Content -NoNewline -LiteralPath "$Build/.config"
+}
 # Copy-Item can preserve an older profile timestamp. Force Kconfig to
 # regenerate the values used by the build when switching cached profiles.
 [IO.File]::SetLastWriteTimeUtc("$Build/.config", [DateTime]::UtcNow)
@@ -552,7 +554,7 @@ function Assert-X86DecoderPosttest([string] $Log) {
     Assert-Match $Log 'insn_decoder_test: success: Decoded and checked [1-9][0-9]* instructions'
     Assert-Match $Log 'insn_sanity: success: Decoded and checked 1000000 random instructions with 0 errors'
 }
-if ($Suite -eq 'checksum') {
+if ($RequireX86Decoder) {
     Assert-Match "$Build/include/config/auto.conf" '^CONFIG_X86_DECODER_SELFTEST=y$'
     Assert-X86DecoderPosttest "$Evidence/kbuild-native.log"
 }
@@ -746,7 +748,7 @@ try {
     Invalidate-KernelLink
     Invoke-Checked make $Make "$Evidence/kbuild-mixed.log"
     Assert-Match "$Evidence/kbuild-mixed.log" 'LD\s+vmlinux[.]o$'
-    if ($Suite -eq 'checksum') { Assert-X86DecoderPosttest "$Evidence/kbuild-mixed.log" }
+    if ($RequireX86Decoder) { Assert-X86DecoderPosttest "$Evidence/kbuild-mixed.log" }
     Assert-Same $Stage "$Build/$Unit.o"
     Assert-Same "$Evidence/test.native.o" "$Build/$Test.o"
     if ($AdditionalTest) { Assert-Same "$Evidence/test-scanf.native.o" "$Build/$AdditionalTest.o" }
