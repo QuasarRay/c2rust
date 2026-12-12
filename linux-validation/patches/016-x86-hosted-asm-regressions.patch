@@ -1,0 +1,51 @@
+diff --git a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -913,6 +913,47 @@
+     assert!(generated.contains("lateout(\"dl\")"), "{generated}");
+ }
+ 
++fn compare_hosted_asm_program(name: &str) {
++    let fixture = Fixture::new("asm-memory-output-x86_64-linux");
++    let source = fixture.copy_source(&format!("{name}.c"));
++    fixture.checked(
++        fixture.command(&fixture.clang)
++            .args(OPTIMIZED)
++            .arg(&source)
++            .args(["-o", "native"]),
++    );
++    fixture.run("native");
++
++    let output = fixture.translate_mode(&source, OPTIMIZED, &[], "generated", false);
++    assert!(output.status.success(), "{}", Fixture::details(&output));
++    let generated = fixture.work.path().join("generated/src").join(format!("{name}.rs"));
++    let emitted = fs::read_to_string(&generated).expect("read unchanged generated Rust");
++    assert!(Regex::new(r"\basm!\s*\(").unwrap().is_match(&emitted), "{emitted}");
++    fixture.checked(
++        fixture.command(&fixture.rustc)
++            .env("RUSTC_BOOTSTRAP", "1")
++            .args(["--edition=2021", "-Awarnings", "-Copt-level=2"])
++            .arg(&generated)
++            .args(["-o", "translated"]),
++    );
++    fixture.run("translated");
++}
++
++#[test]
++fn x86_hosted_asm_writes_to_the_original_memory_operand() {
++    compare_hosted_asm_program("asm_memory_output");
++}
++
++#[test]
++fn x86_hosted_asm_selects_the_register_alternative_for_runtime_inputs() {
++    compare_hosted_asm_program("asm_register_alternatives");
++}
++
++#[test]
++fn x86_hosted_asm_returns_the_carry_and_zero_flags() {
++    compare_hosted_asm_program("asm_flag_output");
++}
++
+ #[test]
+ fn empty_x86_input_barrier_preserves_operand_evaluation() {
+     Fixture::new("x86-freestanding-asm-input-barrier").compare("barrier.c", KERNEL, &[]);
