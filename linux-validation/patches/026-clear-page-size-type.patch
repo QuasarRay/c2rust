@@ -1,0 +1,35 @@
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1195,10 +1195,15 @@
+             return false;
+         }
+         let ast = &self.ast_context;
++        // The x32 ABI uses 32-bit unsigned long and size_t even though
++        // the target's instruction set is x86-64.
++        if ast.target.ends_with("x32") {
++            return false;
++        }
+         let unsigned_count = ast[count.expression].kind.get_qual_type().is_some_and(|ty| {
+             matches!(
+                 ast.resolve_type(ty.ctype).kind,
+-                CTypeKind::ULong | CTypeKind::ULongLong | CTypeKind::UInt64
++                CTypeKind::ULong | CTypeKind::ULongLong | CTypeKind::UInt64 | CTypeKind::Size
+             )
+         });
+         let destination_pointer = ast[destination.expression]
+@@ -1421,9 +1426,13 @@
+                     && std::env::var_os("C2RUST_TRACE_CLEAR_PAGE").is_some()
+                 {
+                     let expression_kind = |arg: &AsmOperand| {
+-                        format!("{:?}", self.ast_context[
++                        let kind = &self.ast_context[
+                             self.ast_context.resolve_parens(arg.expression)
+-                        ].kind)
++                        ].kind;
++                        let ty = kind.get_qual_type().map(|ty| {
++                            &self.ast_context.resolve_type(ty.ctype).kind
++                        });
++                        format!("{kind:?} resolved={ty:?}")
+                     };
+                     eprintln!(
+                         "C2Rust clear_pages proof: target={:?} accepted={} reduced={} original={} operands={} marker={:?} marker_expr={} outs={:?} ins={:?} clobbers={:?} template={:?}",
