@@ -234,7 +234,11 @@ jobs:
           $Scratch = "$env:RUNNER_TEMP/c2rust-breadth"
           New-Item -ItemType Directory -Force $Evidence,$Scratch | Out-Null
           if (-not (Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'C2Rust executable missing' }
-          if (-not (Test-Path -LiteralPath "$Build/vmlinux" -PathType Leaf)) { throw 'Original checksum build missing' }
+          # The validated object-swap cleanup removes live link outputs, not the evidence copy or .cmd records.
+          if (-not (Test-Path -LiteralPath "$Evidence/../native.vmlinux" -PathType Leaf) -or
+              -not (Test-Path -LiteralPath "$Build/include/config/auto.conf" -PathType Leaf)) {
+              throw 'Original checksum build evidence or Kbuild configuration missing'
+          }
           python3 scripts/clang-tools/gen_compile_commands.py -d $Build -o "$Scratch/compile-all.json" $Build
           # Select only pinned, tracked C files. Exclude host tools and build-generated inputs.
           $Tracked = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
