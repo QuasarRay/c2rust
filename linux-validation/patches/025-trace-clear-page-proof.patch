@@ -1,0 +1,32 @@
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1417,6 +1417,29 @@
+                     && (asm == include_str!("clear_page_reduced.att")
+                         || asm == include_str!("clear_page_linux.att"))
+                     && self.linux_clear_page_has_proved_operands(retained, inputs, clobbers);
++                if asm.contains("call __clear_pages_unrolled")
++                    && std::env::var_os("C2RUST_TRACE_CLEAR_PAGE").is_some()
++                {
++                    let expression_kind = |arg: &AsmOperand| {
++                        format!("{:?}", self.ast_context[
++                            self.ast_context.resolve_parens(arg.expression)
++                        ].kind)
++                    };
++                    eprintln!(
++                        "C2Rust clear_pages proof: target={:?} accepted={} reduced={} original={} operands={} marker={:?} marker_expr={} outs={:?} ins={:?} clobbers={:?} template={:?}",
++                        self.ast_context.target,
++                        clear_page,
++                        asm == include_str!("clear_page_reduced.att"),
++                        asm == include_str!("clear_page_linux.att"),
++                        self.linux_clear_page_has_proved_operands(retained, inputs, clobbers),
++                        marker.constraints,
++                        expression_kind(marker),
++                        retained.iter().map(|arg| (&arg.constraints, expression_kind(arg))).collect::<Vec<_>>(),
++                        inputs.iter().map(|arg| (&arg.constraints, expression_kind(arg))).collect::<Vec<_>>(),
++                        clobbers,
++                        asm,
++                    );
++                }
+                 let supported = literal_call || normalized_suffix.is_some() || clear_page;
+                 if supported && marker.constraints == "+r" {
+                     let expr = self.ast_context.resolve_parens(marker.expression);

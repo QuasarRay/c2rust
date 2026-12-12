@@ -113,7 +113,6 @@ jobs:
             -Evidence "${PWD}/.c2rust-work/${{ matrix.suite }}/evidence/asm-objtool"
           cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust-transpile --lib
           cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust-asm-casts --lib
-          cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --features modern-linux-varargs-tests
           $derive = Get-ChildItem "$env:CARGO_TARGET_DIR/debug" -Recurse -File -Filter 'libc2rust_bitfields_derive*.so' |
             Select-Object -First 1
           if (-not $derive) { throw 'Could not find C2Rust bitfield proc macro' }
@@ -250,6 +249,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $env:C2RUST_TEST_CLEAR_PAGE_OBJTOOL -PathType Leaf)) {
               throw 'Pinned Linux Objtool is required for the x86 clear_pages regression'
           }
+          $env:C2RUST_TRACE_CLEAR_PAGE = '1'
           $ClearLog = "$Evidence/clear-page-cargo-test.log"
           try {
               cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --test freestanding_x86_regressions x86_clear_page_alternatives_ *> $ClearLog
@@ -398,6 +398,18 @@ jobs:
               throw "Fewer than $Floor unique translation attempts completed with recorded outcomes"
           }
           if ($Results.Status -ne 'emitted') { Write-Warning $Summary }
+      - name: Run the complete C2Rust integration suite after Linux evidence
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:CARGO_TARGET_DIR = "$PWD/.c2rust-work/cargo"
+          $env:LLVM_CONFIG_PATH = (Get-Command llvm-config-19).Source
+          $env:CLANG_PATH = (Get-Command clang-19).Source
+          $env:LIBCLANG_PATH = '/usr/lib/llvm-19/lib'
+          $env:CMAKE_LLVM_DIR = & $env:LLVM_CONFIG_PATH --cmakedir
+          $env:CMAKE_CLANG_DIR = '/usr/lib/llvm-19/lib/cmake/clang'
+          cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --features modern-linux-varargs-tests
       - name: Upload original test and linker evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
