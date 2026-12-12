@@ -385,6 +385,19 @@ jobs:
               $Name = $Names[($Start + $i) % $Names.Length]
               [pscustomobject]@{ Id = $i; File = $Name; Command = $ByFile[$Name] }
           })
+          # Add out-of-cohort original inputs for exact Kbuild replay without replacing any of the rotating 500.
+          $Replay = @('fs/dcache.c', 'mm/memory.c', 'drivers/clk/clk-fixed-rate_test.c', 'drivers/clk/clk_test.c')
+          $ReplayStatus = @(foreach ($Name in $Replay) {
+              if ($Name -cin $Plan.File) {
+                  [pscustomobject]@{ File = $Name; Selection = 'rotating-cohort' }
+              } elseif ($ByFile.ContainsKey($Name)) {
+                  $Plan += [pscustomobject]@{ Id = $Plan.Count; File = $Name; Command = $ByFile[$Name] }
+                  [pscustomobject]@{ File = $Name; Selection = 'focused-replay' }
+              } else {
+                  [pscustomobject]@{ File = $Name; Selection = 'no-original-kbuild-command' }
+              }
+          })
+          $ReplayStatus | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath "$Evidence/replay-selection.log"
           $Plan.File | Set-Content -LiteralPath "$Evidence/selected-sources.log"
           ConvertTo-Json -InputObject @($Plan) -Depth 7 | Set-Content -LiteralPath "$Evidence/selected-commands.log"
           $Results = @($Plan | ForEach-Object -ThrottleLimit 4 -Parallel {
@@ -418,7 +431,7 @@ jobs:
           $Counts = $Results | Group-Object Status | ForEach-Object { "$($_.Name)=$($_.Count)" }
           $Summary = "Linux C breadth: $($Results.Count) attempted / $Floor required, $($Names.Length) eligible; per-file limit $PerFileLimit; $($Counts -join ', '). Translation only, not compiled or boot-tested."
           $Summary | Tee-Object -FilePath "$Evidence/summary.log" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          $Counted = @($Results | Where-Object Status -ne 'runner-error')
+          $Counted = @($Results | Where-Object { $_.Id -lt $Floor -and $_.Status -ne 'runner-error' })
           if (@($Counted.File | Sort-Object -CaseSensitive -Unique).Count -lt $Floor) {
               throw "Fewer than $Floor unique translation attempts completed with recorded outcomes"
           }
