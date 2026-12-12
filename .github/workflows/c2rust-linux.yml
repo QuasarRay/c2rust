@@ -278,6 +278,10 @@ jobs:
               $Fixture.Source | Set-Content -LiteralPath $InputFile
               $Flags = @('-std=gnu11','-O2','-ffreestanding','-mno-red-zone','-fno-omit-frame-pointer')
               & $Clang @Flags -c $InputFile -o "$FixtureWork/native.o" *> "$Evidence/$($Fixture.Name)-native.log"
+              # Preserve the exact Clang template and native alternative relocations for the compiler repair.
+              & $Clang @Flags -S -emit-llvm $InputFile -o "$Evidence/clear-page-native-llvm.log"
+              & readelf -rSW "$FixtureWork/native.o" *> "$Evidence/clear-page-native-relocs.log"
+              & objdump -drw "$FixtureWork/native.o" *> "$Evidence/clear-page-native-disassembly.log"
               $Entry = @{ file = $InputFile; directory = $FixtureWork; arguments = @($Clang) + $Flags + @('-c',$InputFile) }
               ConvertTo-Json -InputObject @($Entry) -Depth 4 | Set-Content -LiteralPath "$FixtureWork/compile_commands.json"
               $Log = "$Evidence/$($Fixture.Name)-c2rust.log"
