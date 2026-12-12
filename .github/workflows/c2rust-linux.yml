@@ -26,7 +26,7 @@ jobs:
   original-linux-tests:
     name: Original Linux ${{ matrix.suite }} tests on linked Rust
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.suite == 'checksum' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -221,6 +221,79 @@ jobs:
           Invoke-Arm64Fixture 'aarch64-asm-goto-immediate' 'arm64-asm-direct-immediates' 'immediate-direct'
           # The original link rejects an unresolved not_proven_constant; the original driver checks both branches.
           Invoke-Arm64Fixture 'aarch64-constant-p-inline' 'arm64-constant-p-inline' 'constant-expression'
+      - name: Attempt 500 distinct original Linux C translations
+        if: ${{ !cancelled() && matrix.suite == 'checksum' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $Floor = 500
+          $Root = $PWD.Path
+          $Build = "$Root/.c2rust-work/checksum/kbuild"
+          $Compiler = "$Root/.c2rust-work/cargo/debug/c2rust-transpile"
+          $Evidence = "$Root/.c2rust-work/checksum/evidence/breadth"
+          $Scratch = "$env:RUNNER_TEMP/c2rust-breadth"
+          New-Item -ItemType Directory -Force $Evidence,$Scratch | Out-Null
+          if (-not (Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'C2Rust executable missing' }
+          if (-not (Test-Path -LiteralPath "$Build/vmlinux" -PathType Leaf)) { throw 'Original checksum build missing' }
+          python3 scripts/clang-tools/gen_compile_commands.py -d $Build -o "$Scratch/compile-all.json" $Build
+          # Select only pinned, tracked C files. Exclude host tools and build-generated inputs.
+          $Tracked = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          git ls-tree -r --name-only $env:PINNED_LINUX | ForEach-Object {
+              if ($_ -cmatch '^(arch/x86|block|crypto|drivers|fs|init|ipc|kernel|lib|mm|net|security|sound|virt)/.*\.c$') {
+                  [void]$Tracked.Add($_)
+              }
+          }
+          $ByFile = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+          foreach ($Entry in (Get-Content -Raw -LiteralPath "$Scratch/compile-all.json" | ConvertFrom-Json)) {
+              $Relative = [IO.Path]::GetRelativePath($Root, [string]$Entry.file)
+              if ($Tracked.Contains($Relative) -and -not $ByFile.ContainsKey($Relative)) {
+                  $ByFile.Add($Relative, $Entry)
+              }
+          }
+          $Names = [string[]]@($ByFile.Keys)
+          [Array]::Sort($Names, [StringComparer]::Ordinal)
+          if ($Names.Length -lt $Floor) { throw "Only $($Names.Length) distinct pinned C inputs have Kbuild commands; need $Floor" }
+          # Rotate through this inventory by workflow run number; retrying the same run keeps the same batch.
+          $Start = ([long]$env:GITHUB_RUN_NUMBER - 1) * $Floor % $Names.Length
+          $Plan = @(for ($i = 0; $i -lt $Floor; $i++) {
+              $Name = $Names[($Start + $i) % $Names.Length]
+              [pscustomobject]@{ Id = $i; File = $Name; Command = $ByFile[$Name] }
+          })
+          $Plan.File | Set-Content -LiteralPath "$Evidence/selected-sources.log"
+          ConvertTo-Json -InputObject @($Plan) -Depth 7 | Set-Content -LiteralPath "$Evidence/selected-commands.log"
+          $Results = @($Plan | ForEach-Object -ThrottleLimit 4 -Parallel {
+              $ErrorActionPreference = 'Stop'
+              $PSNativeCommandUseErrorActionPreference = $false
+              $Item = $_
+              $Work = Join-Path $using:Scratch $Item.Id
+              $Log = Join-Path $using:Evidence ("{0:D3}.log" -f $Item.Id)
+              New-Item -ItemType Directory -Force $Work | Out-Null
+              ConvertTo-Json -InputObject @($Item.Command) -Depth 6 | Set-Content -LiteralPath "$Work/compile_commands.json"
+              "SOURCE: $($Item.File)" | Set-Content -LiteralPath $Log
+              & timeout --kill-after=3s 30s $using:Compiler --fail-on-error --emit-no-std --modern-x86-va-list -o "$Work/generated" "$Work/compile_commands.json" *>> $Log
+              $Code = $LASTEXITCODE
+              $Base = [IO.Path]::GetFileNameWithoutExtension($Item.File).Replace('-', '_')
+              if ($Base -match '^[0-9]') { $Base = "_$Base" }
+              $Output = Get-ChildItem -LiteralPath "$Work/generated" -File -Recurse -Filter "$Base.rs" -ErrorAction SilentlyContinue |
+                  Where-Object Length -gt 0 | Select-Object -First 1
+              $Hash = if ($Output) { (Get-FileHash -LiteralPath $Output.FullName -Algorithm SHA256).Hash }
+              $Status = switch ($Code) {
+                  0 { if ($Hash) { 'emitted' } else { 'missing-output' } }
+                  { $_ -in 124,137 } { 'timed-out-or-killed' }
+                  { $_ -in 125,126,127 } { 'runner-error' }
+                  default { 'translation-failed' }
+              }
+              [pscustomobject]@{ Id = $Item.Id; File = $Item.File; Status = $Status; ExitCode = $Code; SHA256 = $Hash }
+          } | Sort-Object Id)
+          $Results | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath "$Evidence/results.log"
+          $Counts = $Results | Group-Object Status | ForEach-Object { "$($_.Name)=$($_.Count)" }
+          $Summary = "Linux C breadth: $($Results.Count) attempted / $Floor required, $($Names.Length) eligible; $($Counts -join ', '). Translation only, not compiled or boot-tested."
+          $Summary | Tee-Object -FilePath "$Evidence/summary.log" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          $Counted = @($Results | Where-Object Status -ne 'runner-error')
+          if (@($Counted.File | Sort-Object -CaseSensitive -Unique).Count -lt $Floor) {
+              throw "Fewer than $Floor unique translation attempts completed with recorded outcomes"
+          }
+          if ($Results.Status -ne 'emitted') { Write-Warning $Summary }
       - name: Upload original test and linker evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
