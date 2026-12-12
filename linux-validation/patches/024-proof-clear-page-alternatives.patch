@@ -1,0 +1,352 @@
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -1171,6 +1171,45 @@
+                 _ => return None,
+             }
+         }
++    }
++
++    // The alternate instructions read the physical registers directly. The
++    // stack marker is removable only when the full template proves the
++    // direct fallback and both replacement paths keep RSP balanced.
++    fn linux_clear_page_has_proved_operands(
++        &self,
++        retained: &[AsmOperand],
++        inputs: &[AsmOperand],
++        clobbers: &[String],
++    ) -> bool {
++        let ([count, destination], [zero]) = (retained, inputs) else {
++            return false;
++        };
++        let cc_and_memory = matches!(clobbers, [a, b]
++            if (a == "cc" && b == "memory") || (a == "memory" && b == "cc"));
++        if !cc_and_memory
++            || !matches!(count.constraints.as_str(), "+c" | "+{cx}")
++            || !matches!(destination.constraints.as_str(), "+D" | "+{di}")
++            || !matches!(zero.constraints.as_str(), "a" | "{ax}")
++        {
++            return false;
++        }
++        let ast = &self.ast_context;
++        let unsigned_count = ast[count.expression].kind.get_qual_type().is_some_and(|ty| {
++            matches!(
++                ast.resolve_type(ty.ctype).kind,
++                CTypeKind::ULong | CTypeKind::ULongLong | CTypeKind::UInt64
++            )
++        });
++        let destination_pointer = ast[destination.expression]
++            .kind
++            .get_qual_type()
++            .is_some_and(|ty| matches!(ast.resolve_type(ty.ctype).kind, CTypeKind::Pointer(_)));
++        let direct_zero = matches!(
++            ast[ast.resolve_parens(zero.expression)].kind,
++            CExprKind::Literal(_, CLiteral::Integer(0, _))
++        );
++        unsigned_count && destination_pointer && direct_zero
+     }
+ 
+     fn convert_asm_inner(
+@@ -1371,7 +1410,14 @@
+                     }
+                     _ => false,
+                 };
+-                let supported = literal_call || normalized_suffix.is_some();
++                // Both admitted templates were captured from native Clang output.
++                // Keep their bytes and let normal asm lowering retain the fixed
++                // real operands and the declared memory/condition-code effects.
++                let clear_page = linux_freestanding
++                    && (asm == include_str!("clear_page_reduced.att")
++                        || asm == include_str!("clear_page_linux.att"))
++                    && self.linux_clear_page_has_proved_operands(retained, inputs, clobbers);
++                let supported = literal_call || normalized_suffix.is_some() || clear_page;
+                 if supported && marker.constraints == "+r" {
+                     let expr = self.ast_context.resolve_parens(marker.expression);
+                     match self.ast_context[expr].kind {
+--- /dev/null
++++ b/vendor/c2rust/c2rust-transpile/src/translator/clear_page_reduced.att
+@@ -0,0 +1,34 @@
++771:
++	771:
++	call __clear_pages_unrolled
++772:
++.skip -((((775f-774f)-(772b-771b))) > 0) * (((775f-774f)-(772b-771b))), 0x90
++773:
++.pushsection .altinstructions, "aM", @progbits, 14
++.long 771b - .
++.long 774f - .
++.4byte 1
++.byte 773b - 771b
++.byte 775f-774f
++.popsection
++.pushsection .altinstr_replacement, "ax"
++774:
++	shrq $$3, %rcx; rep stosq
++775:
++.popsection
++
++772:
++.skip -((((775f-774f)-(772b-771b))) > 0) * (((775f-774f)-(772b-771b))), 0x90
++773:
++.pushsection .altinstructions, "aM", @progbits, 14
++.long 771b - .
++.long 774f - .
++.4byte 2
++.byte 773b - 771b
++.byte 775f-774f
++.popsection
++.pushsection .altinstr_replacement, "ax"
++774:
++	rep stosb
++775:
++.popsection
+--- /dev/null
++++ b/vendor/c2rust/c2rust-transpile/src/translator/clear_page_linux.att
+@@ -0,0 +1,42 @@
++# ALT: oldinstr
++771:
++	# ALT: oldinstr
++771:
++	call __clear_pages_unrolled
++772:
++# ALT: padding
++.skip -(((775f-774f)-(772b-771b)) > 0) * ((775f-774f)-(772b-771b)),0x90
++773:
++.pushsection .altinstructions, "aM", @progbits, 14
++ .long 771b - .
++ .long 774f - .
++ .4byte ( 3*32+16)
++ .byte 773b-771b
++ .byte 775f-774f
++.popsection
++.pushsection .altinstr_replacement, "ax"
++912: .pushsection .discard.annotate_data, "M", @progbits, 8; .long 912b - ., 1; .popsection
++# ALT: replacement
++774:
++	shrq $$3, %rcx; rep stosq
++775:
++.popsection
++
++772:
++# ALT: padding
++.skip -(((775f-774f)-(772b-771b)) > 0) * ((775f-774f)-(772b-771b)),0x90
++773:
++.pushsection .altinstructions, "aM", @progbits, 14
++ .long 771b - .
++ .long 774f - .
++ .4byte ( 9*32+ 9)
++ .byte 773b-771b
++ .byte 775f-774f
++.popsection
++.pushsection .altinstr_replacement, "ax"
++912: .pushsection .discard.annotate_data, "M", @progbits, 8; .long 912b - ., 1; .popsection
++# ALT: replacement
++774:
++	rep stosb
++775:
++.popsection
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -1638,3 +1638,113 @@
+ fn x86_extern_array_preserves_file_and_block_scope_bindings() {
+     Fixture::new("x86-extern-array").compare("linker_extern.c", FREESTANDING, &[]);
+ }
++
++#[test]
++fn x86_clear_page_alternatives_preserve_memory_effects_and_relocations() {
++    let fixture = Fixture::new("x86-clear-page-alternative");
++    let source = fixture.copy_source("clear_page_alternative.c");
++    let driver = fixture.copy_source("driver.c");
++    let stub = fixture.copy_source("fallback.S");
++    let flags = &[
++        "-O2",
++        "-std=gnu11",
++        "-ffreestanding",
++        "-mno-red-zone",
++        "-fno-omit-frame-pointer",
++    ];
++    fixture.checked(
++        fixture.command(&fixture.clang)
++            .args(flags)
++            .args(["-c", "-o", "native.o"])
++            .arg(&source),
++    );
++    let generated = fixture.translated_source(
++        &source,
++        flags,
++        &["--modern-x86-va-list"],
++        "generated",
++    );
++    let original = fs::read(&generated).expect("retain exact emitted Rust bytes");
++    let emitted = String::from_utf8_lossy(&original);
++    assert!(Regex::new(r"\basm!\s*\(").unwrap().is_match(&emitted));
++    assert!(emitted.contains(".altinstr_replacement"));
++    assert!(!emitted.contains("nostack"));
++    fixture.compile_rust_with_args(
++        &generated,
++        "obj",
++        "translated.o",
++        false,
++        &["-Cno-redzone=yes", "-Cforce-frame-pointers=yes"],
++    );
++    assert_eq!(fs::read(&generated).unwrap(), original);
++    if let Some(objtool) = env::var_os("C2RUST_TEST_CLEAR_PAGE_OBJTOOL") {
++        for object in ["native.o", "translated.o"] {
++            let output = fixture.output(
++                fixture.command(&objtool)
++                    .args(["--stackval", "--static-call", "--uaccess", "--werror", object]),
++            );
++            assert!(
++                output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
++                "strict Objtool for {object}: {}",
++                Fixture::details(&output),
++            );
++        }
++    }
++    let alternative_section = Regex::new(r"(?m)Relocation section '[^']*\.rela\.altinstructions'[^\n]*contains\s+4 entries").unwrap();
++    let fallback_symbol = Regex::new(r"(?m)R_X86_64_(PC32|PLT32)\b[^\n]*\b__clear_pages_unrolled\b").unwrap();
++    for (object, executable) in [("native.o", "native"), ("translated.o", "translated")] {
++        let relocs = fixture.checked(fixture.command("readelf").args(["-rW", object]));
++        assert!(alternative_section.is_match(&relocs), "{object}: {relocs}");
++        assert!(fallback_symbol.is_match(&relocs), "{object}: {relocs}");
++        fixture.checked(
++            fixture.command(&fixture.clang)
++                .args(flags)
++                .arg(&driver)
++                .arg(&stub)
++                .args([object, "-o", executable]),
++        );
++        fixture.run(executable);
++    }
++}
++
++#[test]
++fn x86_clear_page_alternatives_reject_unproved_stack_operand_removal() {
++    let fixture = Fixture::new("x86-clear-page-alternative");
++    let source = fs::read_to_string(fixture.copy_source("clear_page_alternative.c")).unwrap();
++    let flags = &[
++        "-O2",
++        "-std=gnu11",
++        "-ffreestanding",
++        "-mno-red-zone",
++        "-fno-omit-frame-pointer",
++    ];
++    // Each mutation is well-formed native C and assembler. Never run these
++    // objects: their contracts intentionally do not match the fallback stub.
++    let mutations = [
++        ("other_symbol", "call __clear_pages_unrolled", "call different_fallback"),
++        ("other_replacement", "rep stosb", "rep stosw"),
++        ("extra_instruction", "rep stosb", "nop; rep stosb"),
++        ("stack_read", "call __clear_pages_unrolled", "testq %2, %2; call __clear_pages_unrolled"),
++        ("wrong_count_register", "\"+c\"(len)", "\"+S\"(len)"),
++        ("nonzero_accumulator", "\"a\"(0)", "\"a\"(1)"),
++        ("missing_memory", "\"cc\", \"memory\"", "\"cc\""),
++    ];
++    for (name, original, replacement) in mutations {
++        assert_eq!(source.matches(original).count(), 1, "{name}");
++        let variant = fixture.work.path().join(format!("{name}.c"));
++        fs::write(&variant, source.replacen(original, replacement, 1)).unwrap();
++        fixture.checked(
++            fixture.command(&fixture.clang)
++                .args(flags)
++                .args(["-c", "-o", "negative-native.o"])
++                .arg(&variant),
++        );
++        let output = fixture.translate(&variant, flags, &["--modern-x86-va-list"], name);
++        let diagnostic = Fixture::details(&output);
++        assert!(
++            !output.status.success()
++                && diagnostic.contains("only a value read of the x86-64 Linux stack register is supported"),
++            "{name}: expected rejection of the unproved RSP operand: {diagnostic}",
++        );
++    }
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-clear-page-alternative/clear_page_alternative.c
+@@ -0,0 +1,32 @@
++/*
++ * Benign reduction of the three x86 clearing instruction sequences.
++ * The alternative metadata is shaped like Linux v7.3.8, but this fixture
++ * never patches executable text. The standalone harness exercises fallback.
++ */
++typedef __SIZE_TYPE__ count_t;
++register unsigned long current_stack_pointer __asm__("rsp");
++
++#define OLD_LEN "772b-771b"
++#define REPL_LEN "775f-774f"
++#define PAD_LEN "((" REPL_LEN ")-(" OLD_LEN "))"
++#define OLD(old) \
++    "771:\n\t" old "\n772:\n" \
++    ".skip -((" PAD_LEN ") > 0) * (" PAD_LEN "), 0x90\n773:\n"
++#define RECORD(feature) \
++    ".pushsection .altinstructions, \"aM\", @progbits, 14\n" \
++    ".long 771b - .\n.long 774f - .\n.4byte " #feature "\n" \
++    ".byte 773b - 771b\n.byte " REPL_LEN "\n.popsection\n"
++#define REPLACEMENT(code) \
++    ".pushsection .altinstr_replacement, \"ax\"\n" \
++    "774:\n\t" code "\n775:\n.popsection\n"
++#define ALT(old, code, feature) OLD(old) RECORD(feature) REPLACEMENT(code)
++
++void clear_page_alternative(void *ptr, count_t len)
++{
++    __asm__ volatile(
++        ALT(ALT("call __clear_pages_unrolled", "shrq $3, %%rcx; rep stosq", 1),
++            "rep stosb", 2)
++        : "+c"(len), "+D"(ptr), "+r"(current_stack_pointer)
++        : "a"(0)
++        : "cc", "memory");
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-clear-page-alternative/driver.c
+@@ -0,0 +1,19 @@
++typedef __SIZE_TYPE__ count_t;
++extern void clear_page_alternative(void *ptr, count_t len);
++
++int main(void)
++{
++    static const count_t sizes[] = { 0, 8, 24, 64 };
++    for (count_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
++        unsigned char bytes[96];
++        for (count_t i = 0; i < sizeof(bytes); ++i)
++            bytes[i] = 0x5a;
++        clear_page_alternative(bytes + 8, sizes[k]);
++        for (count_t i = 0; i < sizeof(bytes); ++i) {
++            unsigned char expected = i >= 8 && i < 8 + sizes[k] ? 0 : 0x5a;
++            if (bytes[i] != expected)
++                return (int)(k + 1);
++        }
++    }
++    return 0;
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-clear-page-alternative/fallback.S
+@@ -0,0 +1,8 @@
++.text
++.globl __clear_pages_unrolled
++.type __clear_pages_unrolled,@function
++__clear_pages_unrolled:
++    rep stosb
++    ret
++.size __clear_pages_unrolled, .-__clear_pages_unrolled
++.section .note.GNU-stack,"",@progbits
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -962,8 +962,18 @@
+ - **Stage:** `c2rust-ast-exporter/src/AstExporter.cpp::VisitDeclRefExpr` reduced every reference to the canonical Clang declaration even when the translation unit exports a distinct file-scope variable ID because the canonical variable is a block-scope extern.
+ - **Red before:** [Focused hosted evidence, run 48985861172](https://github.com/QuasarRay/c2rust/actions/runs/48985861172/artifacts/16624137383) shows Clang compiling the reduced C source and resolving the two references to different lexical declarations. C2Rust exits 1 with `name not declared: 'linker_probe_blob'` in the file-scope-referencing function.
+ - **Candidate fix:** Use the file-scope extern's exported ID when Clang's exact lexical declaration is file scope and its canonical declaration is an extern local. Keep canonicalization for ordinary redeclarations and the lexical block binding for block references.
+-- **Regression:** The standard Cargo test `x86_extern_array_preserves_file_and_block_scope_bindings` links native and unchanged generated objects against a separate C definition of the array and checks both callers return its address and can read two distinct bytes. Green hosted execution is pending.
++- **Regression:** The standard Cargo test `x86_extern_array_preserves_file_and_block_scope_bindings` links native and unchanged generated objects against a separate C definition of the array and checks both callers return its address and can read two distinct bytes.
++- **Green after:** [Run 48991851189, focused compiler artifact](https://github.com/QuasarRay/c2rust/actions/runs/48991851189/artifacts/16627459316) passed the exact Cargo test x86_extern_array_preserves_file_and_block_scope_bindings (1 passed, 0 failed, 124 filtered). Native C and untouched generated Rust both linked to the separately defined external array and checked its address and bytes. This is not yet a production Linux linker-symbol replay.
+ - **Linux evidence:** The analogous missing-symbol signatures in pinned Linux breadth are candidates, not individually verified manifestations of this root cause. Retest each unchanged input and distinguish emission from linkage and runtime.
++
++- **Original emission:** [Checksum breadth in run 48991851189](https://github.com/QuasarRay/c2rust/actions/runs/48991851189/artifacts/16631155261) emitted Rust for unchanged `kernel/printk/printk.c` with the same Kbuild command after its previous `__init_begin` rejection; `fs/dcache.c` still reports its distinct missing symbol. This is not a Rust compile or an original printk runtime test.
++
++### C2R-LNX-106: x86-64 clear_pages alternatives used a rejected dummy stack operand
++
++- **Stage:** `translator/assembly.rs::convert_asm_inner` rejected the GNU read-write stack marker even when it was not referenced in the template. The original source uses this marker for a direct, stack-balanced call and two CPU-selected alternative instructions.
++- **Red before:** Unchanged `mm/memory.c` is rejected at the inline `clear_pages` helper in the original [breadth artifact](https://github.com/QuasarRay/c2rust/actions/runs/48977260892/artifacts/16622398364). The focused Clang fixture compiles natively and C2Rust rejects it with the same stack-register diagnostic.
++- **Candidate fix:** Require byte-for-byte identity with either captured Clang x86/Linux template, plus the required fixed registers, zero accumulator, pointer and unsigned count types, explicit condition-code and memory clobbers, and the known dummy RSP binding. Keep original directives, instructions, annotations, and the stack-using asm contract. Do not elide the marker for other assembly.
++- **Hosted evidence:** [Original Kbuild LLVM capture](https://github.com/QuasarRay/c2rust/actions/runs/49001003334/artifacts/16630494778) confirmed both replacement records plus the Linux data annotations. The standard Cargo tests compare untouched Rust against native for the independent fallback fixture and reject mismatched variants. Hosted validation, including strict Objtool on the fixture, is pending. This does not claim runtime alternate selection or successful translation of all of `mm/memory.c`.
+ 
+ ## Maintenance checklist
+ 
