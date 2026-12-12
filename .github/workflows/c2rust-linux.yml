@@ -221,6 +221,96 @@ jobs:
           Invoke-Arm64Fixture 'aarch64-asm-goto-immediate' 'arm64-asm-direct-immediates' 'immediate-direct'
           # The original link rejects an unresolved not_proven_constant; the original driver checks both branches.
           Invoke-Arm64Fixture 'aarch64-constant-p-inline' 'arm64-constant-p-inline' 'constant-expression'
+      - name: Reproduce two observed C2Rust diagnostics on focused fixtures
+        if: ${{ !cancelled() && matrix.suite == 'checksum' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $Root = $PWD.Path
+          $Compiler = "$Root/.c2rust-work/cargo/debug/c2rust-transpile"
+          $Work = "$env:RUNNER_TEMP/c2rust-baseline-probes"
+          $Evidence = "$Root/.c2rust-work/checksum/evidence/baseline-probes"
+          $Clang = (Get-Command clang-19 -CommandType Application | Select-Object -First 1).Source
+          $env:CLANG_PATH = $Clang
+          $env:RUST_BACKTRACE = '1'
+          New-Item -ItemType Directory -Force $Work,$Evidence | Out-Null
+          $Loop = @'
+          unsigned sum_four(const unsigned *input)
+          {
+              unsigned total = 0;
+          #pragma clang loop unroll(full)
+              for (unsigned i = 0; i < 4; ++i)
+                  total += input[i];
+              return total;
+          }
+          '@
+          $Clear = @'
+          /*
+           * Benign reduction of the three x86 clearing instruction sequences.
+           * The alternative metadata is shaped like Linux v7.3.8, but this fixture
+           * never patches executable text. The standalone harness exercises fallback.
+           */
+          typedef __SIZE_TYPE__ count_t;
+          register unsigned long current_stack_pointer __asm__("rsp");
+
+          #define OLD_LEN "772b-771b"
+          #define REPL_LEN "775f-774f"
+          #define PAD_LEN "((" REPL_LEN ")-(" OLD_LEN "))"
+          #define OLD(old) \
+              "771:\n\t" old "\n772:\n" \
+              ".skip -((" PAD_LEN ") > 0) * (" PAD_LEN "), 0x90\n773:\n"
+          #define RECORD(feature) \
+              ".pushsection .altinstructions, \"aM\", @progbits, 14\n" \
+              ".long 771b - .\n.long 774f - .\n.4byte " #feature "\n" \
+              ".byte 773b - 771b\n.byte " REPL_LEN "\n.popsection\n"
+          #define REPLACEMENT(code) \
+              ".pushsection .altinstr_replacement, \"ax\"\n" \
+              "774:\n\t" code "\n775:\n.popsection\n"
+          #define ALT(old, code, feature) OLD(old) RECORD(feature) REPLACEMENT(code)
+
+          void clear_page_alternative(void *ptr, count_t len)
+          {
+              __asm__ volatile(
+                  ALT(ALT("call __clear_pages_unrolled", "shrq $3, %%rcx; rep stosq", 1),
+                      "rep stosb", 2)
+                  : "+c"(len), "+D"(ptr), "+r"(current_stack_pointer)
+                  : "a"(0)
+                  : "cc", "memory");
+          }
+          '@
+          $Fixtures = @(
+              @{ Name = 'loop-hint'; Source = $Loop; Exit = 101; Expected = 'Unknown statement attribute: loop' }
+              @{ Name = 'clear-page-alternative'; Source = $Clear; Exit = 1; Expected = 'only a value read of the x86-64 Linux stack register is supported' }
+          )
+          foreach ($Fixture in $Fixtures) {
+              $FixtureWork = Join-Path $Work $Fixture.Name
+              New-Item -ItemType Directory -Force $FixtureWork | Out-Null
+              $InputFile = "$FixtureWork/$($Fixture.Name).c"
+              $Fixture.Source | Set-Content -LiteralPath $InputFile
+              $Flags = @('-std=gnu11','-O2','-ffreestanding','-mno-red-zone','-fno-omit-frame-pointer')
+              & $Clang @Flags -c $InputFile -o "$FixtureWork/native.o" *> "$Evidence/$($Fixture.Name)-native.log"
+              if ($Fixture.Name -eq 'loop-hint') {
+                  & $Clang @Flags -Xclang -ast-dump -fsyntax-only $InputFile *> "$Evidence/loop-hint-ast.log"
+                  if (-not (Select-String -Quiet -SimpleMatch 'LoopHintAttr' -LiteralPath "$Evidence/loop-hint-ast.log")) {
+                      throw 'Clang did not produce the expected loop hint attribute'
+                  }
+              }
+              $Entry = @{ file = $InputFile; directory = $FixtureWork; arguments = @($Clang) + $Flags + @('-c',$InputFile) }
+              ConvertTo-Json -InputObject @($Entry) -Depth 4 | Set-Content -LiteralPath "$FixtureWork/compile_commands.json"
+              $Log = "$Evidence/$($Fixture.Name)-c2rust.log"
+              $PSNativeCommandUseErrorActionPreference = $false
+              try {
+                  & timeout --kill-after=3s 90s $Compiler --fail-on-error --emit-no-std --modern-x86-va-list -o "$FixtureWork/generated" "$FixtureWork/compile_commands.json" *> $Log
+                  $ExitCode = $LASTEXITCODE
+              } finally {
+                  $PSNativeCommandUseErrorActionPreference = $true
+              }
+              if ($ExitCode -ne $Fixture.Exit -or -not (Select-String -Quiet -SimpleMatch $Fixture.Expected -LiteralPath $Log)) {
+                  throw "$($Fixture.Name): expected pre-fix exit $($Fixture.Exit) and diagnostic; got exit $ExitCode. See the archived log."
+              }
+              "$($Fixture.Name): native compile passed; C2Rust reproduced the intended pre-fix diagnostic (exit $ExitCode)." |
+                  Tee-Object -FilePath "$Evidence/result.log" -Append
+          }
       - name: Attempt 500 distinct original Linux C translations
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
         run: |
