@@ -284,6 +284,43 @@ jobs:
           if (-not (Select-String -Quiet -Pattern 'test result: ok\. 1 passed; 0 failed' -LiteralPath $CargoLog)) {
               throw 'The exact linker-extern Cargo regression did not execute and pass'
           }
+      - name: Diagnose repeated block-scope extern declarations
+        if: ${{ !cancelled() && matrix.suite == 'checksum' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $Root = $PWD.Path
+          $Evidence = "$Root/.c2rust-work/checksum/evidence/baseline-probes"
+          $Work = "$env:RUNNER_TEMP/c2rust-repeated-block-extern"
+          $Sources = "$Root/../linux-validation/probes/repeated-block-extern"
+          $Compiler = "$Root/.c2rust-work/cargo/debug/c2rust-transpile"
+          $Clang = (Get-Command clang-19 -CommandType Application | Select-Object -First 1).Source
+          New-Item -ItemType Directory -Force $Evidence,$Work | Out-Null
+          Copy-Item -LiteralPath "$Sources/input.c" -Destination "$Work/input.c"
+          Copy-Item -LiteralPath "$Sources/check.c" -Destination "$Work/check.c"
+          $InputFile = "$Work/input.c"
+          $Flags = @('-std=gnu11','-O2','-ffreestanding')
+          & $Clang @Flags $InputFile "$Work/check.c" -o "$Work/native" *> "$Evidence/block-extern-native.log"
+          & "$Work/native" *>> "$Evidence/block-extern-native.log"
+          & $Clang @Flags -Xclang -ast-dump -fsyntax-only $InputFile *> "$Evidence/block-extern-ast.log"
+          $Entry = @{ file = $InputFile; directory = $Work; arguments = @($Clang) + $Flags + @('-c',$InputFile) }
+          ConvertTo-Json -InputObject @($Entry) -Depth 4 | Set-Content -LiteralPath "$Work/compile_commands.json"
+          $Log = "$Evidence/block-extern-c2rust.log"
+          $PSNativeCommandUseErrorActionPreference = $false
+          try {
+              & timeout --kill-after=3s 90s $Compiler --fail-on-error --emit-no-std -o "$Work/generated" "$Work/compile_commands.json" *> $Log
+              $Code = $LASTEXITCODE
+          } finally {
+              $PSNativeCommandUseErrorActionPreference = $true
+          }
+          $BindsWrong = $Code -eq 1 -and (Select-String -Quiet -SimpleMatch "Failed to translate second_block_reference: name not declared: 'compiler_probe_table'" -LiteralPath $Log)
+          $Output = "$Work/generated/src/input.rs"
+          $Hash = if ($Code -eq 0 -and (Test-Path -LiteralPath $Output -PathType Leaf)) {
+              (Get-FileHash -LiteralPath $Output -Algorithm SHA256).Hash
+          }
+          "Native oracle passed; exit=$Code; expected missing binding=$([bool]$BindsWrong); emitted SHA256=$Hash" |
+              Tee-Object -FilePath "$Evidence/block-extern-result.log"
+          $global:LASTEXITCODE = 0
       - name: Capture the unchanged Linux clear_pages assembly
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
         run: |
