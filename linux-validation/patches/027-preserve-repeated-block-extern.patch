@@ -1,0 +1,90 @@
+--- a/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
++++ b/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
+@@ -2009,15 +2009,16 @@
+ 
+         auto *referenced = DRE->getDecl();
+         auto *decl = referenced->getCanonicalDecl();
+-        // Keep the lexical binding that the translation unit exports when
+-        // a file-scope extern follows a block-scope extern for the same
+-        // symbol. The canonical declaration is not a Rust global in that
+-        // case. References within the original block still use its ID.
++        // A block-scope canonical extern does not establish a Rust
++        // binding in another block or at file scope. Export the exact
++        // lexical declaration when it has its own extern item. Ordinary
++        // globals and internally linked variables stay canonical.
+         if (const auto *canonicalVar = dyn_cast<VarDecl>(decl)) {
+             const auto *referencedVar = cast<VarDecl>(referenced);
+             if (canonicalVar->isExternC() && canonicalVar->isLocalVarDecl() &&
+                 referencedVar->isExternC() &&
+-                referencedVar->getLexicalDeclContext()->isTranslationUnit()) {
++                (referencedVar->getLexicalDeclContext()->isTranslationUnit() ||
++                 (referencedVar->isLocalVarDecl() && referencedVar->hasExternalStorage()))) {
+                 decl = referenced;
+             }
+         }
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -1748,3 +1748,8 @@
+         );
+     }
+ }
++
++#[test]
++fn x86_extern_array_preserves_separate_block_bindings() {
++    Fixture::new("x86-repeated-block-extern").compare("input.c", FREESTANDING, &[]);
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-repeated-block-extern/input.c
+@@ -0,0 +1,15 @@
++/* Lexical-binding reduction, no runtime code patching or linker script. */
++#define TABLE_AT(i) do {                                      \
++    extern const int compiler_probe_table[];                  \
++    return compiler_probe_table + (i);                        \
++} while (0)
++
++const int *first_block_reference(void)
++{
++    TABLE_AT(0);
++}
++
++const int *second_block_reference(void)
++{
++    TABLE_AT(1);
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-repeated-block-extern/check.c
+@@ -0,0 +1,12 @@
++const int compiler_probe_table[] = {17, 93};
++
++const int *first_block_reference(void);
++const int *second_block_reference(void);
++
++int main(void)
++{
++    const int *first = first_block_reference();
++    const int *second = second_block_reference();
++    return first != compiler_probe_table || second != compiler_probe_table + 1
++        || *first != 17 || *second != 93;
++}
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -973,7 +973,18 @@
+ - **Stage:** `translator/assembly.rs::convert_asm_inner` rejected the GNU read-write stack marker even when it was not referenced in the template. The original source uses this marker for a direct, stack-balanced call and two CPU-selected alternative instructions.
+ - **Red before:** Unchanged `mm/memory.c` is rejected at the inline `clear_pages` helper in the original [breadth artifact](https://github.com/QuasarRay/c2rust/actions/runs/48977260892/artifacts/16622398364). The focused Clang fixture compiles natively and C2Rust rejects it with the same stack-register diagnostic.
+ - **Candidate fix:** Require byte-for-byte identity with either captured Clang x86/Linux template, plus the required fixed registers, zero accumulator, pointer and unsigned count types, explicit condition-code and memory clobbers, and the known dummy RSP binding. Keep original directives, instructions, annotations, and the stack-using asm contract. Do not elide the marker for other assembly.
+-- **Hosted evidence:** [Original Kbuild LLVM capture](https://github.com/QuasarRay/c2rust/actions/runs/49001003334/artifacts/16630494778) confirmed both replacement records plus the Linux data annotations. The standard Cargo tests compare untouched Rust against native for the independent fallback fixture and reject mismatched variants. Hosted validation, including strict Objtool on the fixture, is pending. This does not claim runtime alternate selection or successful translation of all of `mm/memory.c`.
++- **Hosted evidence:** [Original Kbuild LLVM capture](https://github.com/QuasarRay/c2rust/actions/runs/49001003334/artifacts/16630494778) confirmed both replacement records plus the Linux data annotations.
++- **Focused red and correction:** [Run 49016558170](https://github.com/QuasarRay/c2rust/actions/runs/49016558170/artifacts/16634972730) confirmed an exact match of the reduced template and the expected registers and clobbers, but the first proof rejected the count typedef. The AST converter represents Clang's `__SIZE_TYPE__` as `CTypeKind::Size`. The repaired guard admits this on the 64-bit target and excludes x32.
++- **Green after:** [Run 49019564829](https://github.com/QuasarRay/c2rust/actions/runs/49019564829/artifacts/16637283254) passed both standard Cargo regression tests, with the original Linux Objtool executable mandatory in that workflow step. Native and unedited generated objects passed the relocation checks and Objtool and matched on the independent fallback harness (zero-length and bounded clearing with canaries). The negative test rejects seven mismatched forms without running them.
++- **Original emission:** [Breadth run 49016558170](https://github.com/QuasarRay/c2rust/actions/runs/49016558170/artifacts/16637167005) emitted Rust for unchanged `arch/x86/kernel/head64.c`, `arch/x86/mm/init.c` and `mm/page_alloc.c` with the same Kbuild commands that recorded the original stack operand error. Original `mm/memory.c` advanced to a distinct missing `zero_page_pfn` binding. These results do not prove successful compilation of those original Rust units, full kernel link, boot, or the dynamic CPU-selected alternatives.
++
++### C2R-LNX-107: A repeated block-scope extern resolved to a different block
++
++- **Stage:** `c2rust-ast-exporter/src/AstExporter.cpp::VisitDeclRefExpr` reduced the second reference to the first block's canonical C declaration even though the two emitted Rust extern items have independent scopes.
++- **Red before:** [Run 49022644265, focused evidence](https://github.com/QuasarRay/c2rust/actions/runs/49022644265/artifacts/16642071040) passed a Clang-native fixture linked against a separate C array definition. Clang's AST references each lexical declaration separately; C2Rust exited 1 in `second_block_reference`: `name not declared: 'compiler_probe_table'`.
++- **Candidate fix:** Preserve the exact referenced local C extern declaration ID when it has external storage and the canonical declaration is itself local, following the same exporter rule as the earlier file-scope exception. Ordinary canonical global bindings remain unchanged.
++- **Regression:** `x86_extern_array_preserves_separate_block_bindings` in the standard Cargo test runner links both native and untouched generated objects against a separately defined array and checks exact addresses and values independently of the already-green file-scope case. Hosted green is pending.
++- **Original candidates:** Pinned `fs/dcache.c` and `mm/memory.c` show similar missing extern names in different lexical blocks. These production instances need separate same-command evidence; no original Rust compilation or runtime result is claimed here.
+ 
+ ## Maintenance checklist
+ 
