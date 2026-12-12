@@ -1,0 +1,16 @@
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -872,6 +872,12 @@
+ original x86 indirect thunk template, and it does not change call-stack
+ lowering. See the separate original perf investigation.
+ 
++### Historical x86-64 hosted inline assembly regression coverage
++
++- **Repair and stage:** `c29e0ecf7` changed `c2rust-transpile/src/translator/assembly.rs`: `parse_constraints` chooses the general-register alternative for the full `Ir`, `rI`, `re` and `er` spellings, not their immediate-only variants. Assembly lowering accounts for memory writes even when a C memory output becomes a Rust address input. Supported C flag outputs are materialized as byte-sized `SETcc` results and assigned back as booleans or integers. A narrow, literal no-data direct call uses Rust's normal stack contract instead of inventing a write-back location for the dummy Linux RSP output; a real RSP write is still rejected.
++- **Tests:** The original `asm-memory-output-x86_64-linux` and `stack-call-x86_64-linux` inputs now run in the shell-free Cargo regression runner: `cargo test --locked -p c2rust --test freestanding_x86_regressions x86_hosted_asm_`. The first three cases check memory write-back, register alternatives and carry/zero flags. The two stack cases check a direct call with the original no-red-zone/frame-pointer flags and an explicit write rejected with the expected diagnostic. Valid fixtures require Rust `asm!` and both the optimized native and unedited generated executables to return zero.
++- **Verified hosted:** [Run 48925451706](https://github.com/QuasarRay/c2rust/actions/runs/48925451706/job/150475810566) passed the first three fixtures (122/122 overall). [Run 48928252217](https://github.com/QuasarRay/c2rust/actions/runs/48928252217/job/150485446542) passed all five (124/124 overall) and the separate strict original Linux Objtool smoke check. These are replayed green results; the exact compiler parent was not replayed for historical red evidence. They do not prove general stack-marker lowering or additional Linux test coverage.
++
+ ### Open investigation: x86 stack marker semantics in a direct assembly call
+ A nonprivileged native oracle showed that a plain GNU read/write RSP marker by
+ itself did not establish the arithmetic helper's SysV entry alignment. The
