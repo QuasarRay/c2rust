@@ -227,6 +227,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $Floor = 500
+          $env:RUST_BACKTRACE = '1'
           $Root = $PWD.Path
           $Build = "$Root/.c2rust-work/checksum/kbuild"
           $Compiler = "$Root/.c2rust-work/cargo/debug/c2rust-transpile"
@@ -274,9 +275,12 @@ jobs:
               New-Item -ItemType Directory -Force $Work | Out-Null
               ConvertTo-Json -InputObject @($Item.Command) -Depth 6 | Set-Content -LiteralPath "$Work/compile_commands.json"
               "SOURCE: $($Item.File)" | Set-Content -LiteralPath $Log
+              $Elapsed = [Diagnostics.Stopwatch]::StartNew()
               & timeout --kill-after=3s 30s $using:Compiler --fail-on-error --emit-no-std --modern-x86-va-list -o "$Work/generated" "$Work/compile_commands.json" *>> $Log
               $Code = $LASTEXITCODE
-              $Base = [IO.Path]::GetFileNameWithoutExtension($Item.File).Replace('-', '_')
+              $Elapsed.Stop()
+              # C2Rust normalizes each non-alphanumeric character in the file stem.
+              $Base = [IO.Path]::GetFileNameWithoutExtension($Item.File) -creplace '[^A-Za-z0-9]', '_'
               if ($Base -match '^[0-9]') { $Base = "_$Base" }
               $Output = Get-ChildItem -LiteralPath "$Work/generated" -File -Recurse -Filter "$Base.rs" -ErrorAction SilentlyContinue |
                   Where-Object Length -gt 0 | Select-Object -First 1
@@ -287,7 +291,7 @@ jobs:
                   { $_ -in 125,126,127 } { 'runner-error' }
                   default { 'translation-failed' }
               }
-              [pscustomobject]@{ Id = $Item.Id; File = $Item.File; Status = $Status; ExitCode = $Code; SHA256 = $Hash }
+              [pscustomobject]@{ Id = $Item.Id; File = $Item.File; Status = $Status; ExitCode = $Code; ElapsedMs = $Elapsed.ElapsedMilliseconds; SHA256 = $Hash }
           } | Sort-Object Id)
           $Results | ConvertTo-Csv -NoTypeInformation | Set-Content -LiteralPath "$Evidence/results.log"
           $Counts = $Results | Group-Object Status | ForEach-Object { "$($_.Name)=$($_.Count)" }
