@@ -230,6 +230,7 @@ jobs:
             linux/.c2rust-work/${{ matrix.suite }}/evidence/**/*.log
             linux/.c2rust-work/${{ matrix.suite }}/evidence/**/*.ktap
             linux/.c2rust-work/${{ matrix.suite }}/evidence/**/*.sha256
+            linux/.c2rust-work/${{ matrix.suite }}/evidence/arm64-asm-*/generated.rs
             linux/.c2rust-work/${{ matrix.suite }}/evidence/*.config
             linux/.c2rust-work/${{ matrix.suite }}/evidence/build-source.txt
           include-hidden-files: true
