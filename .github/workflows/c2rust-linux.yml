@@ -151,6 +151,16 @@ jobs:
               & $Translator --fail-on-error --emit-no-std --overwrite-existing -o $Generated "$Work/compile_commands.json" *> "$Evidence/translate.log"
               $Rust = "$Generated/src/branch_immediate.rs"
               $OriginalHash = (Get-FileHash -LiteralPath $Rust -Algorithm SHA256).Hash
+              if ($Check -ne 'constant-expression') {
+                  $RustSource = Get-Content -LiteralPath $Rust -Raw
+                  if ($RustSource -notmatch '\basm!\s*\(' -or $RustSource -notmatch '=\s*label\s*\{') {
+                      throw "AArch64 asm goto fixture did not emit Rust inline asm with a label operand: $FixtureName"
+                  }
+                  Copy-Item -LiteralPath $Rust -Destination "$Evidence/generated.rs"
+                  if ((Get-FileHash -LiteralPath "$Evidence/generated.rs" -Algorithm SHA256).Hash -ne $OriginalHash) {
+                      throw "Archived AArch64 inline asm source differs from generated Rust: $FixtureName"
+                  }
+              }
               $env:RUSTC_BOOTSTRAP = '1'
               rustc --edition=2021 --target $Target --crate-type lib --emit=obj -Cpanic=abort -Copt-level=2 -Awarnings $Rust -o $Translated *> "$Evidence/rustc.log"
               if ((Get-FileHash -LiteralPath $Rust -Algorithm SHA256).Hash -ne $OriginalHash) { throw 'Generated Rust changed' }
