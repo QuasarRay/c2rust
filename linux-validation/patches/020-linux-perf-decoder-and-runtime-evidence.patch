@@ -1,0 +1,11 @@
+diff --git a/vendor/c2rust/docs/linux-c2rust-defect-history.md b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -945,6 +945,7 @@
+ - **Production input:** Unchanged Linux `kernel/events/core.c` declares `perf_sched_work` using a timer-list marker equivalent to `(void *)0x300 + POISON_POINTER_DELTA`. Linux needs that marker initialized in the file, not by a hosted constructor.
+ - **Fix:** Share one proof predicate between classification and lowering. On x86-64 Linux freestanding, only an explicit integer-origin void pointer with an integer-constant byte adjustment uses integer address arithmetic. Real object pointers retain their original pointer-offset path.
+ - **Regression:** The standard freestanding Cargo suite checks native parity for a self-linked aggregate with a numeric marker, no hosted initializer symbol, and retention of real object pointer offsets. The compiler without this repair emits a hosted initializer for the same fixture.
++- **Original linked perf validation:** [Run 48939164949](https://github.com/QuasarRay/c2rust/actions/runs/48939164949/job/150521918601) compiled unchanged Linux v7.3.8 `kernel/events/core.c` through C2Rust, passed strict original Objtool on `core.stage.o`, and linked `__x64_sys_perf_event_open` from the generated object (its compared instructions match the Rust body, not the native body). The original Kbuild x86 decoder accepted 938,673 instructions in native `.text` and 945,277 in mixed `.text`; the original sanity check reported 1,000,000 cases and zero errors per build. Both kernels passed all nine original software perf cases (watermark 1, thread SIGTRAP 5, ring-buffer mmap 3), with no skips in those case sets. The [perf artifact](https://github.com/QuasarRay/c2rust/actions/runs/48939164949/artifacts/16601799904) contains the original logs and matching pre/post generated-source hashes. Whole-image decoding is not a functional equivalence proof; hardware PMU and AUX cases remain outside this QEMU profile.
+ 
+ ## Maintenance checklist
+ 
