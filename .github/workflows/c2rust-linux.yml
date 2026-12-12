@@ -316,69 +316,31 @@ jobs:
           if (-not (Select-String -Quiet -Pattern 'test result: ok\. 1 passed; 0 failed' -LiteralPath $CargoLog)) {
               throw 'The exact full-unroll Cargo regression did not execute and pass'
           }
-      - name: Record a focused linker-extern declaration diagnostic
+      - name: Verify the C2Rust linker-extern scope regression
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $Root = $PWD.Path
-          $Compiler = "$Root/.c2rust-work/cargo/debug/c2rust-transpile"
-          $Work = "$env:RUNNER_TEMP/c2rust-linker-extern-probe"
           $Evidence = "$Root/.c2rust-work/checksum/evidence/baseline-probes"
+          New-Item -ItemType Directory -Force $Evidence | Out-Null
           $Clang = (Get-Command clang-19 -CommandType Application | Select-Object -First 1).Source
           $env:CLANG_PATH = $Clang
-          $env:RUST_BACKTRACE = '1'
-          New-Item -ItemType Directory -Force $Work,$Evidence | Out-Null
-          $Source = @'
-          static inline const unsigned char *earlier_local_declaration(void)
-          {
-              extern const unsigned char linker_probe_blob[];
-              return linker_probe_blob;
-          }
-
-          extern const unsigned char linker_probe_blob[];
-
-          const unsigned char *probe_outer_reference(void)
-          {
-              return linker_probe_blob;
-          }
-
-          const unsigned char *probe_local_reference(void)
-          {
-              return earlier_local_declaration();
-          }
-          '@
-          $InputFile = "$Work/linker_extern.c"
-          $Source | Set-Content -LiteralPath $InputFile
-          $Flags = @('-std=gnu11','-O2','-ffreestanding')
-          & $Clang @Flags -c $InputFile -o "$Work/native.o" *> "$Evidence/linker-extern-native.log"
-          & $Clang @Flags -Xclang -ast-dump -fsyntax-only $InputFile *> "$Evidence/linker-extern-ast.log"
-          $Entry = @{ file = $InputFile; directory = $Work; arguments = @($Clang) + $Flags + @('-c',$InputFile) }
-          ConvertTo-Json -InputObject @($Entry) -Depth 4 | Set-Content -LiteralPath "$Work/compile_commands.json"
-          $Log = "$Evidence/linker-extern-c2rust.log"
-          $PSNativeCommandUseErrorActionPreference = $false
+          $env:C2RUST_TEST_CLANG = $Clang
+          $env:CARGO_TARGET_DIR = "$Root/.c2rust-work/cargo"
+          $env:LLVM_CONFIG_PATH = (Get-Command llvm-config-19).Source
+          $env:LIBCLANG_PATH = '/usr/lib/llvm-19/lib'
+          $env:CMAKE_LLVM_DIR = & $env:LLVM_CONFIG_PATH --cmakedir
+          $env:CMAKE_CLANG_DIR = '/usr/lib/llvm-19/lib/cmake/clang'
+          $CargoLog = "$Evidence/linker-extern-cargo-test.log"
           try {
-              & timeout --kill-after=3s 90s $Compiler --fail-on-error --emit-no-std -o "$Work/generated" "$Work/compile_commands.json" *> $Log
-              $ExitCode = $LASTEXITCODE
+              cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --test freestanding_x86_regressions x86_extern_array_preserves_file_and_block_scope_bindings -- --exact *> $CargoLog
           } finally {
-              $PSNativeCommandUseErrorActionPreference = $true
+              if (Test-Path -LiteralPath $CargoLog) { Get-Content -LiteralPath $CargoLog -Tail 30 }
           }
-          $ExpectedFailure = $ExitCode -eq 1 -and (Select-String -Quiet -SimpleMatch "name not declared: 'linker_probe_blob'" -LiteralPath $Log)
-          $OutputFile = "$Work/generated/src/linker_extern.rs"
-          $Emitted = $ExitCode -eq 0 -and (Test-Path -LiteralPath $OutputFile -PathType Leaf)
-          if ($Emitted) {
-              $Hash = (Get-FileHash -LiteralPath $OutputFile -Algorithm SHA256).Hash
-              "Focused extern reduction emitted Rust ($Hash); this input did not reproduce the observed Linux diagnostic." |
-                  Tee-Object -FilePath "$Evidence/linker-extern-result.log"
-          } elseif ($ExpectedFailure) {
-              "Focused extern reduction reproduced the missing Rust binding with native Clang compile successful." |
-                  Tee-Object -FilePath "$Evidence/linker-extern-result.log"
-          } else {
-              "Focused extern reduction did not match the observed diagnostic (exit $ExitCode); examine its archived log." |
-                  Tee-Object -FilePath "$Evidence/linker-extern-result.log"
+          if (-not (Select-String -Quiet -Pattern 'test result: ok\. 1 passed; 0 failed' -LiteralPath $CargoLog)) {
+              throw 'The exact linker-extern Cargo regression did not execute and pass'
           }
-          # Exploratory outcome is recorded rather than interpreted as a compiler fix.
-          $global:LASTEXITCODE = 0
       - name: Upload focused compiler diagnostics before breadth
         if: ${{ !cancelled() && matrix.suite == 'checksum' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

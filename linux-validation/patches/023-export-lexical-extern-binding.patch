@@ -1,0 +1,90 @@
+--- a/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
++++ b/vendor/c2rust/c2rust-ast-exporter/src/AstExporter.cpp
+@@ -2007,7 +2007,20 @@
+         LLVM_DEBUG(DRE->getDecl()->getType()->dump());
+         LLVM_DEBUG(DRE->getType()->dump());
+ 
+-        auto decl = DRE->getDecl()->getCanonicalDecl();
++        auto *referenced = DRE->getDecl();
++        auto *decl = referenced->getCanonicalDecl();
++        // Keep the lexical binding that the translation unit exports when
++        // a file-scope extern follows a block-scope extern for the same
++        // symbol. The canonical declaration is not a Rust global in that
++        // case. References within the original block still use its ID.
++        if (const auto *canonicalVar = dyn_cast<VarDecl>(decl)) {
++            const auto *referencedVar = cast<VarDecl>(referenced);
++            if (canonicalVar->isExternC() && canonicalVar->isLocalVarDecl() &&
++                referencedVar->isExternC() &&
++                referencedVar->getLexicalDeclContext()->isTranslationUnit()) {
++                decl = referenced;
++            }
++        }
+ 
+         std::vector<void *> childIds{decl};
+         encode_entry(DRE, TagDeclRefExpr, childIds);
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -1633,3 +1633,8 @@
+     );
+     fixture.run("translated");
+ }
++
++#[test]
++fn x86_extern_array_preserves_file_and_block_scope_bindings() {
++    Fixture::new("x86-extern-array").compare("linker_extern.c", FREESTANDING, &[]);
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-extern-array/linker_extern.c
+@@ -0,0 +1,17 @@
++static inline const unsigned char *earlier_local_declaration(void)
++{
++    extern const unsigned char linker_probe_blob[];
++    return linker_probe_blob;
++}
++
++extern const unsigned char linker_probe_blob[];
++
++const unsigned char *probe_outer_reference(void)
++{
++    return linker_probe_blob;
++}
++
++const unsigned char *probe_local_reference(void)
++{
++    return earlier_local_declaration();
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-extern-array/check.c
+@@ -0,0 +1,13 @@
++const unsigned char linker_probe_blob[] = {17, 93};
++
++const unsigned char *probe_outer_reference(void);
++const unsigned char *probe_local_reference(void);
++
++int main(void)
++{
++    const unsigned char *outer = probe_outer_reference();
++    const unsigned char *local = probe_local_reference();
++    if (outer != linker_probe_blob || local != linker_probe_blob)
++        return 1;
++    return outer[0] != 17 || local[1] != 93;
++}
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -955,6 +955,16 @@
+ - **Red before:** [Focused baseline, run 48960822106](https://github.com/QuasarRay/c2rust/actions/runs/48960822106/job/150607821009) used Clang 19 and verified `LoopHintAttr`: native compilation succeeded while C2Rust exited 101 with the same panic on a four-iteration summation. The separate baseline workflow step inherited the expected native exit status after logging its results; the diagnostic evidence is independently archived under `baseline-probes`.
+ - **Green after:** [Run 48974408768, checksum job](https://github.com/QuasarRay/c2rust/actions/runs/48974408768/job/150632370684) passed `cargo test --manifest-path vendor/c2rust/Cargo.toml --locked -p c2rust --test freestanding_x86_regressions x86_clang_unroll_full_preserves_loop_execution -- --exact`. It compiles and runs native C and unchanged generated Rust for summation, unsigned wrap, break, and continue. The fixture is `tests/integration/x86-loop-hint/loop_hint.c`, executed through the normal Cargo runner, and CI requires one executed pass. This does not yet verify successful translation or runtime coverage of the entire original blake2s source.
+ 
++- **Original emission verified:** [Breadth run 48977260892, checksum job](https://github.com/QuasarRay/c2rust/actions/runs/48977260892/job/150658888866) emitted Rust for the unchanged `lib/crypto/blake2s.c` with the same normalized Kbuild invocation as pre-fix run 48960822106. This breadth result is emission only, not Rust compilation or an original blake2s runtime test.
++
++### C2R-LNX-105: A block-scope extern can hide the file-scope Rust binding
++
++- **Stage:** `c2rust-ast-exporter/src/AstExporter.cpp::VisitDeclRefExpr` reduced every reference to the canonical Clang declaration even when the translation unit exports a distinct file-scope variable ID because the canonical variable is a block-scope extern.
++- **Red before:** [Focused hosted evidence, run 48985861172](https://github.com/QuasarRay/c2rust/actions/runs/48985861172/artifacts/16624137383) shows Clang compiling the reduced C source and resolving the two references to different lexical declarations. C2Rust exits 1 with `name not declared: 'linker_probe_blob'` in the file-scope-referencing function.
++- **Candidate fix:** Use the file-scope extern's exported ID when Clang's exact lexical declaration is file scope and its canonical declaration is an extern local. Keep canonicalization for ordinary redeclarations and the lexical block binding for block references.
++- **Regression:** The standard Cargo test `x86_extern_array_preserves_file_and_block_scope_bindings` links native and unchanged generated objects against a separate C definition of the array and checks both callers return its address and can read two distinct bytes. Green hosted execution is pending.
++- **Linux evidence:** The analogous missing-symbol signatures in pinned Linux breadth are candidates, not individually verified manifestations of this root cause. Retest each unchanged input and distinguish emission from linkage and runtime.
++
+ ## Maintenance checklist
+ 
+ Check that an original test's failure mechanism is compiled and active in
