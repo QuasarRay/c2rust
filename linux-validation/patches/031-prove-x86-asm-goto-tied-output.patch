@@ -1,0 +1,227 @@
+--- a/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
++++ b/vendor/c2rust/c2rust/tests/freestanding_x86_regressions.rs
+@@ -1753,3 +1753,27 @@
+ fn x86_extern_array_preserves_separate_block_bindings() {
+     Fixture::new("x86-repeated-block-extern").compare("input.c", FREESTANDING, &[]);
+ }
++
++#[test]
++fn x86_goto_tied_output_preserves_value_on_both_edges() {
++    let fixture = Fixture::new("x86-asm-goto-output");
++    let generated = fixture.compare("input.c", GNU_KERNEL, &[]);
++    let emitted = fs::read_to_string(generated).expect("read unchanged emitted assembly");
++    assert!(Regex::new(r"\basm!\s*\(").unwrap().is_match(&emitted));
++    assert!(emitted.contains("setne"));
++    if let Some(objtool) = env::var_os("C2RUST_TEST_CLEAR_PAGE_OBJTOOL") {
++        let checked = fixture.output(
++            fixture.command(objtool).args(["--stackval", "--static-call", "--uaccess", "--werror", "translated.o"]),
++        );
++        assert!(
++            checked.status.success() && checked.stdout.is_empty() && checked.stderr.is_empty(),
++            "strict Objtool emitted diagnostics: {}", Fixture::details(&checked)
++        );
++    }
++}
++
++#[test]
++fn x86_goto_tied_output_rejects_unproved_instructions() {
++    Fixture::new("x86-asm-goto-output")
++        .rejected_bound("unsupported.c", "asm goto with output operands is not supported");
++}
+--- a/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
++++ b/vendor/c2rust/c2rust-transpile/src/translator/assembly.rs
+@@ -738,6 +738,39 @@
+     }
+ }
+ 
++/// Conservative first lowering: one 32-bit early-clobber tied output,
++/// one independent input, a direct final branch, and no other exits.
++/// The wrapper must verify architecture, volatility, operands and their
++/// side effects/types, and the explicit flags-only clobber list first.
++fn x86_two_operand_final_branch(asm: &str) -> Option<(&str, &'static str)> {
++    let (body, branch) = asm.rsplit_once('\n')?;
++    let (update, compare) = body.split_once('\n')?;
++    let (op, args) = update.trim().split_once(char::is_whitespace)?;
++    if !matches!(op, "addl" | "subl") {
++        return None;
++    }
++    let (imm, dst) = args.split_once(',')?;
++    if dst.trim() != "$0" {
++        return None;
++    }
++    let imm = imm.trim().strip_prefix("$$")?;
++    let digits = imm.strip_prefix('-').unwrap_or(imm);
++    if digits.is_empty()
++        || !digits.bytes().all(|c| c.is_ascii_digit())
++        || imm.parse::<i32>().is_err()
++        || compare.trim() != "testl $1, $1"
++    {
++        return None;
++    }
++    // Clang includes a hidden tied input after the explicit input.
++    let setcc = match branch.trim() {
++        "je ${3:l}" | "jz ${3:l}" => "sete",
++        "jne ${3:l}" | "jnz ${3:l}" => "setne",
++        _ => return None,
++    };
++    Some((body, setcc))
++}
++
+ /// Rewrite a LLVM inline assembly template string into an asm!-compatible one
+ /// by translating its references to operands (of the form $0 or $x0) to {0} or
+ /// {0:y} (and wrapping mem-only references in square brackets).
+@@ -1012,6 +1045,19 @@
+                 return Ok(stmts);
+             }
+         }
++        if let Some((target, 1)) = goto_target {
++            if self.tcfg.emit_no_std
++                && self.tcfg.translate_asm
++                && self.ast_context.target.starts_with("x86_64-")
++                && self.ast_context.target.contains("-linux")
++            {
++                if let Some(stmts) = self.convert_x86_goto_tied_output(
++                    ctx, span, asm, inputs, outputs, clobbers, target,
++                )? {
++                    return Ok(stmts);
++                }
++            }
++        }
+         let specialization = self.function_context.borrow().symbolic_asm.clone();
+         if let (Some((site, plan)), Some((target, _))) = (specialization, goto_target) {
+             if plan.sites.first().is_some_and(|(_, addresses)| {
+@@ -1038,6 +1084,86 @@
+             ctx, span, is_volatile, asm, inputs, outputs, clobbers, goto_target,
+             &IndexMap::new(), true,
+         )
++    }
++
++    fn convert_x86_goto_tied_output(
++        &self,
++        ctx: ExprContext,
++        span: Span,
++        asm: &str,
++        inputs: &[AsmOperand],
++        outputs: &[AsmOperand],
++        clobbers: &[String],
++        target: &Ident,
++    ) -> TranslationResult<Option<Vec<Stmt>>> {
++        let ([input], [out], [flags]) = (inputs, outputs, clobbers) else {
++            return Ok(None);
++        };
++        if out.constraints != "+&r" || input.constraints != "r" || flags != "cc" {
++            return Ok(None);
++        }
++        let Some((body, setcc)) = x86_two_operand_final_branch(asm) else {
++            return Ok(None);
++        };
++        let local_unsigned = |original, read| {
++            let ast = &self.ast_context;
++            let source = ast.resolve_parens(original);
++            let source = match &ast[source].kind {
++                CExprKind::ImplicitCast(_, child, CastKind::LValueToRValue, _, _) if read => {
++                    ast.resolve_parens(*child)
++                }
++                _ => source,
++            };
++            let CExprKind::DeclRef(typ, var, _) = ast[source].kind else {
++                return None;
++            };
++            let CDeclKind::Variable { has_static_duration: false, .. } = ast[var].kind else {
++                return None;
++            };
++            if typ.qualifiers.is_volatile
++                || !matches!(ast.resolve_type(typ.ctype).kind, CTypeKind::UInt | CTypeKind::UInt32)
++            {
++                return None;
++            }
++            Some(var)
++        };
++        let (Some(value_var), Some(input_var)) = (
++            local_unsigned(out.expression, false),
++            local_unsigned(input.expression, true),
++        ) else {
++            return Ok(None);
++        };
++        if value_var == input_var {
++            return Ok(None);
++        }
++
++        // The narrow recognizer has proved the only branch is the final direct
++        // Jcc. SETcc reads the same flags and defines a dedicated discriminator
++        // without changing flags. Rust's CFG dispatches after both asm
++        // outputs are written; keep the original early-clobber constraint.
++        let mut value = self.convert_expr(ctx.used(), out.expression, None)?;
++        let mut input = self.convert_expr(ctx.used(), input.expression, None)?;
++        let mut stmts = std::mem::take(value.stmts_mut());
++        stmts.append(input.stmts_mut());
++        let value = value.into_value();
++        let input = input.into_value();
++        let selector = self.fresh_asm_target();
++        let template = body.split_once('\n').and_then(|(update, _)| {
++            update.trim().rsplit_once(',').map(|(head, _)| {
++                format!("{}, {{0:e}}\n testl {{1:e}}, {{1:e}}", head.replace("$$", "$"))
++            })
++        }).expect("validated two-instruction assembly");
++        let asm_text = syn::LitStr::new(&format!("{template}\n{setcc} {{2}}"), span);
++        self.use_feature("asm");
++        stmts.extend([
++            syn::parse_quote!(let #selector: u8;),
++            syn::parse_quote! {
++                ::core::arch::asm!(#asm_text, inout(reg) #value, in(reg) #input,
++                    lateout(reg_byte) #selector, options(att_syntax, nostack));
++            },
++            syn::parse_quote!(let #target = #selector as usize;),
++        ]);
++        Ok(Some(stmts))
+     }
+ 
+     fn convert_x86_hweight_alternative(
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-asm-goto-output/check.c
+@@ -0,0 +1,14 @@
++/* This driver is linked against each object separately; unsigned wrap is intentional. */
++#include <limits.h>
++unsigned step_with_branch(unsigned, unsigned);
++int main(void) {
++    const unsigned cases[] = {0, 1, 142, UINT_MAX};
++    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
++        const unsigned expected = cases[i] + 3u;
++        if (step_with_branch(cases[i], 0) != (expected ^ 0x10u))
++            return 1;
++        if (step_with_branch(cases[i], 1) != (expected ^ 0x80u))
++            return 2;
++    }
++    return 0;
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-asm-goto-output/input.c
+@@ -0,0 +1,13 @@
++/* Benign fixture: verify that a tied arithmetic output reaches both C successors. */
++unsigned step_with_branch(unsigned value, unsigned take_branch) {
++    asm goto("addl $3, %[result]\n\t"
++             "testl %[branch], %[branch]\n\t"
++             "jnz %l[other]"
++             : [result] "+&r"(value)
++             : [branch] "r"(take_branch)
++             : "cc"
++             : other);
++    return value ^ 0x10u;
++other:
++    return value ^ 0x80u;
++}
+--- /dev/null
++++ b/vendor/c2rust/tests/integration/x86-asm-goto-output/unsupported.c
+@@ -0,0 +1,12 @@
++unsigned unsupported(unsigned value, unsigned flag) {
++    asm goto("orl $1, %[result]\n\t"
++             "testl %[branch], %[branch]\n\t"
++             "jnz %l[other]"
++             : [result] "+&r"(value)
++             : [branch] "r"(flag)
++             : "cc"
++             : other);
++    return value;
++other:
++    return value ^ 1u;
++}
