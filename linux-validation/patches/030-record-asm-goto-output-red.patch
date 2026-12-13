@@ -1,0 +1,15 @@
+--- a/vendor/c2rust/docs/linux-c2rust-defect-history.md
++++ b/vendor/c2rust/docs/linux-c2rust-defect-history.md
+@@ -987,4 +987,12 @@
+ - **Original candidates:** Pinned `fs/dcache.c` and `mm/memory.c` show similar missing extern names in different lexical blocks. The [run 49022644265 breadth evidence](https://github.com/QuasarRay/c2rust/actions/runs/49022644265/artifacts/16644800184) also records missing overlay symbols from `OF_OVERLAY_DECLARE` in two pinned clock KUnit translation units. The macro declares each overlay boundary as a block-scope extern; this is a related candidate, not an established common root cause. The rotating cohort is preserved and all four unchanged inputs with original Kbuild commands can be scheduled for a same-command replay. **Original emission:** [Run 49034647433](https://github.com/QuasarRay/c2rust/actions/runs/49034647433/artifacts/16646960075) emitted Rust for unchanged `fs/dcache.c` with the exact Kbuild command that previously rejected the local linker declaration (canonical command SHA256 `fd42190bd4378acc3f595b69840c197d558ea39dfcf793f628e384065b6ef916`). The output's SHA256 was `7123D95FB50B308788425B151B34D454BE58960F75559B5E2E2184ED5687FFA6`. No original Rust compilation, Objtool result for this file, or runtime result is established.
+ 
++- **Further unchanged-source evidence:** [Run 49040506067](https://github.com/QuasarRay/c2rust/actions/runs/49040506067/artifacts/16650025318) emitted both `drivers/clk/clk-fixed-rate_test.c` and `drivers/clk/clk_test.c` with the exact Kbuild command entries that previously rejected overlay linker names. `mm/memory.c`, also with the same Kbuild command, moved beyond the missing `zero_page_pfn` binding to the distinct `copy_user_generic` assembly stack-register check. No new original object or KUnit runtime is claimed.
++
++### C2R-LNX-108: GNU asm goto with a tied output is rejected
++
++- **Stage:** `translator/assembly.rs::convert_asm_inner` rejects any nonempty output list when goto labels are present. The current Rust code path dispatches labels by a case value but is not yet a substitute for preserving the GNU tied output on each successor.
++- **Red before:** [Run 49046001123](https://github.com/QuasarRay/c2rust/actions/runs/49046001123/artifacts/16648899537) ran both paths for the Clang-native arithmetic oracle, including unsigned wrap. Clang 19 captured a `callbr` with one early-clobber register output and its tied input. C2Rust exited 1 in `step_with_branch` with `asm goto with output operands is not supported`. Reduced source and driver are in `linux-validation/probes/asm-goto-output/`.
++- **Status:** Hosted native/red diagnostic only, not a standard Cargo regression yet. A fix must preserve register timing, condition flags, both successors, and the updated output value; keep the rejection in all unproved forms. This is separate from the stack-pointer diagnostic in `mm/memory.c`.
++
+ ## Maintenance checklist
+ 
